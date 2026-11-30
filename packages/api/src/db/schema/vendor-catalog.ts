@@ -11,9 +11,11 @@ import { relations, sql } from "drizzle-orm";
 import {
   boolean,
   date,
+  foreignKey,
   index,
   int,
   json,
+  longtext,
   mysqlEnum,
   mysqlTable,
   text,
@@ -120,6 +122,31 @@ export const vendorCatalogImports = mysqlTable(
   },
   (t) => [index("vendor_catalog_imports_vendor_id_idx").on(t.vendorId)],
 );
+
+export const vendorCatalogTasks = mysqlTable("vendor_catalog_tasks", {
+  importId: ulidRef().primaryKey(),
+  fileDigest: varchar({ length: 64 }).notNull(),
+  revision: int().notNull().default(0),
+  runId: ulidRef(),
+  runStartedAt: timestamp(),
+}, (t) => [foreignKey({
+  name: "catalog_task_import_fk", columns: [t.importId], foreignColumns: [vendorCatalogImports.id],
+}).onDelete("cascade")]);
+
+export const vendorCatalogTaskEvents = mysqlTable("vendor_catalog_task_events", {
+  id: ulidPk(),
+  importId: ulidRef().notNull(),
+  kind: mysqlEnum(["uploaded", "requested", "extracted", "review_saved", "failed", "applied"]).notNull(),
+  userId: ulidRef().references(() => users.id, { onDelete: "set null" }),
+  message: text().notNull(),
+  revision: int(),
+  draftJson: longtext(),
+  createdAt: timestamp().notNull().default(sql`CURRENT_TIMESTAMP`),
+}, (t) => [
+  foreignKey({ name: "catalog_task_event_task_fk", columns: [t.importId], foreignColumns: [vendorCatalogTasks.importId] }).onDelete("cascade"),
+  index("vendor_catalog_task_events_import_idx").on(t.importId, t.id),
+  unique("vendor_catalog_task_revision_unique").on(t.importId, t.revision),
+]);
 
 export const vendorCatalogItemsRelations = relations(vendorCatalogItems, ({ one, many }) => ({
   vendor: one(vendors, {

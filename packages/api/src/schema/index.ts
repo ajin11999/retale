@@ -1,5 +1,6 @@
 import { createSchema } from "graphql-yoga";
 import type { GraphQLContext } from "../lib/context.ts";
+import * as agentWorkflowsDomain from "./agent-workflows.ts";
 import * as addressesDomain from "./addresses.ts";
 import * as authDomain from "./auth.ts";
 import * as businessDomain from "./business.ts";
@@ -16,6 +17,7 @@ import * as productImagesDomain from "./product-images.ts";
 import * as productsDomain from "./products.ts";
 import * as purchaseAlertsDomain from "./purchase-alerts.ts";
 import * as purchasesDomain from "./purchases.ts";
+import * as quickPickerDomain from "./quick-picker.ts";
 import * as receivingDomain from "./receiving.ts";
 import * as reorderDomain from "./reorder.ts";
 import * as reportsDomain from "./reports.ts";
@@ -62,6 +64,7 @@ export const schema = createSchema<GraphQLContext>({
     deliveriesDomain.typeDefs,
     customersDomain.typeDefs,
     posDomain.typeDefs,
+    quickPickerDomain.typeDefs,
     ordersDomain.typeDefs,
     trackingDomain.typeDefs,
     transfersDomain.typeDefs,
@@ -76,6 +79,7 @@ export const schema = createSchema<GraphQLContext>({
     productAlertsDomain.typeDefs,
     businessDomain.typeDefs,
     addressesDomain.typeDefs,
+    agentWorkflowsDomain.typeDefs,
     reportsDomain.typeDefs,
     journalDomain.typeDefs,
     requisitionsDomain.typeDefs,
@@ -93,6 +97,7 @@ export const schema = createSchema<GraphQLContext>({
     deliveriesDomain.resolvers,
     customersDomain.resolvers,
     posDomain.resolvers,
+    quickPickerDomain.resolvers,
     ordersDomain.resolvers,
     trackingDomain.resolvers,
     transfersDomain.resolvers,
@@ -107,6 +112,7 @@ export const schema = createSchema<GraphQLContext>({
     productAlertsDomain.resolvers,
     businessDomain.resolvers,
     addressesDomain.resolvers,
+    agentWorkflowsDomain.resolvers,
     reportsDomain.resolvers,
     journalDomain.resolvers,
     requisitionsDomain.resolvers,

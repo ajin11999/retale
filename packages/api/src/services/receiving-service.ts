@@ -247,12 +247,13 @@ export async function resolveReceivingScan(
 export async function commitReceivingCheck(
   deliveryId: string,
   userId: string,
+  opts?: deliveries.CommitDeliveryOptions,
 ): Promise<Delivery> {
   const delivery = await loadCheck(deliveryId);
   if (delivery.status !== "draft") {
     throw new ReceivingError("NOT_DRAFT", "the check has already been committed");
   }
-  return deliveries.commitDelivery(deliveryId, userId);
+  return deliveries.commitDelivery(deliveryId, userId, opts);
 }
 
 /** Completeness of a line, from committed delivery state vs. ordered qty. */

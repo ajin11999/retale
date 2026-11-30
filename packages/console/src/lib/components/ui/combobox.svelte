@@ -12,6 +12,7 @@
     value = $bindable(),
     placeholder = "",
     disabled = false,
+    required = false,
     id,
     class: className = "",
     onCreate,
@@ -22,6 +23,7 @@
     value?: string;
     placeholder?: string;
     disabled?: boolean;
+    required?: boolean;
     id?: string;
     class?: string;
     /** Fired when the user picks an option (not on external `value` changes). */
@@ -137,17 +139,18 @@
     if (e.key === "ArrowDown") {
       e.preventDefault();
       if (!open) return openMenu();
-      highlight = Math.min(highlight + 1, optionCount - 1);
+      highlight = Math.max(0, Math.min(highlight + 1, optionCount - 1));
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       highlight = Math.max(highlight - 1, 0);
     } else if (e.key === "Enter" && !e.ctrlKey && !e.metaKey) {
       // Ctrl/Cmd+Enter is left to bubble so a parent form can submit on it.
-      if (open && highlight < filtered.length) {
-        e.preventDefault();
-        choose(filtered[highlight]);
-      } else if (open && showCreate && highlight === filtered.length) {
-        e.preventDefault();
+      if (!open) return;
+      e.preventDefault();
+      const option = filtered[highlight];
+      if (option) {
+        choose(option);
+      } else if (showCreate && highlight === filtered.length) {
         create();
       }
     } else if (e.key === "Escape") {
@@ -183,6 +186,7 @@
     aria-expanded={open}
     aria-controls={listId}
     aria-autocomplete="list"
+    aria-required={required || undefined}
     autocomplete="off"
     {placeholder}
     {disabled}

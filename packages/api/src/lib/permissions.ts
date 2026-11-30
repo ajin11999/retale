@@ -71,6 +71,7 @@ export const PERMISSIONS = [
   // Points of sale
   "pos.create",
   "pos.edit",
+  "pos.quick_pick.manage",
   "pos.archive",
   "pos.hard_delete",
   // Tracking accounts

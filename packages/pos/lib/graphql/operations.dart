@@ -105,6 +105,21 @@ class Ops {
     }
   ''';
 
+  static const posQuickPicker = '''
+    query PosQuickPicker(\$posSessionId: ID!) {
+      posQuickPicker(posSessionId: \$posSessionId) {
+        posId
+        groups {
+          key labelEn labelId
+          items {
+            variantId displayStyle tileLabel
+            variant { productName label priceMinor thumbnailUrl }
+          }
+        }
+      }
+    }
+  ''';
+
   /// Orders rung on a POS session, newest first — the register history view.
   static const sessionOrders = '''
     query SessionOrders(\$posSessionId: ID!, \$limit: Int) {

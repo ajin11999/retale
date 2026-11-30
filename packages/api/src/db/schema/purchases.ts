@@ -22,6 +22,7 @@ import { users } from "./auth.ts";
 import { productVariants } from "./products.ts";
 import { purchaseRequisitionItems } from "./requisitions.ts";
 import { vendors } from "./vendors.ts";
+import { requestForQuotations } from "./rfqs.ts";
 import { money, timestamps, ulidPk, ulidRef } from "./_helpers.ts";
 
 /** `complete` is set by the delivery transaction; `cancelled` is manual. */
@@ -45,6 +46,7 @@ export const purchases = mysqlTable("purchases", {
   snapshotVendorName: varchar({ length: 300 }).notNull(),
   date: date({ mode: "string" }).notNull(),
   sourceDocument: varchar({ length: 300 }),
+  rfqId: ulidRef().unique().references(() => requestForQuotations.id, { onDelete: "set null" }),
   memo: text(),
   // Optional "get this PO sent by" date — for a draft accumulated over time
   // ahead of a vendor's delivery run. Drives the `send_due` alert; null = no

@@ -3,19 +3,21 @@
 // ledger insert recomputes `vendors.balanceMinor` in the same transaction so
 // the cached total never drifts. See docs/design-decisions.md → "Vendors".
 
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import {
   type VENDOR_KINDS,
   type VENDOR_SEND_CHANNELS,
+  vendorAliases,
   vendorLedger,
   vendors,
 } from "../db/schema/vendors.ts";
 import { db } from "../lib/db.ts";
-import { isMoney } from "../lib/money.ts";
+import { isMoney, roundMoney } from "../lib/money.ts";
 
 export type VendorErrorCode =
   | "VENDOR_NOT_FOUND"
+  | "ALIAS_NOT_FOUND"
   | "INVALID_INPUT"
   | "HAS_BALANCE";
 
@@ -30,6 +32,7 @@ export class VendorError extends Error {
 }
 
 type Vendor = typeof vendors.$inferSelect;
+type VendorAlias = typeof vendorAliases.$inferSelect;
 type LedgerEntry = typeof vendorLedger.$inferSelect;
 type SendChannel = (typeof VENDOR_SEND_CHANNELS)[number];
 type VendorKind = (typeof VENDOR_KINDS)[number];
@@ -61,6 +64,7 @@ export { loadVendor as getVendor };
 
 export async function createVendor(input: {
   name: string;
+  legalName?: string | null;
   kind?: VendorKind | null;
   phone?: string | null;
   email?: string | null;
@@ -81,6 +85,7 @@ export async function createVendor(input: {
   await db.insert(vendors).values({
     id,
     name: input.name.trim(),
+    legalName: input.legalName?.trim() || null,
     kind: input.kind ?? "supplier",
     phone: input.phone ?? null,
     email: input.email ?? null,
@@ -107,6 +112,7 @@ export async function updateVendor(
   id: string,
   patch: {
     name?: string;
+    legalName?: string | null;
     kind?: VendorKind;
     phone?: string | null;
     email?: string | null;
@@ -130,6 +136,9 @@ export async function updateVendor(
     .update(vendors)
     .set({
       ...(patch.name !== undefined && { name: patch.name.trim() }),
+      ...(patch.legalName !== undefined && {
+        legalName: patch.legalName?.trim() || null,
+      }),
       ...(patch.kind !== undefined && { kind: patch.kind }),
       ...(patch.phone !== undefined && { phone: patch.phone }),
       ...(patch.email !== undefined && { email: patch.email }),
@@ -179,7 +188,7 @@ async function syncBalance(tx: Tx, vendorId: string): Promise<void> {
     .where(eq(vendorLedger.vendorId, vendorId));
   await tx
     .update(vendors)
-    .set({ balanceMinor: Number(sums[0]?.total ?? 0) })
+    .set({ balanceMinor: roundMoney(Number(sums[0]?.total ?? 0)) })
     .where(eq(vendors.id, vendorId));
 }
 
@@ -201,12 +210,13 @@ export async function postPurchaseOnAccount(
     createdByUserId?: string | null;
   },
 ): Promise<void> {
-  if (!isMoney(input.amountMinor) || input.amountMinor <= 0) return;
+  const amountMinor = roundMoney(input.amountMinor);
+  if (!isMoney(amountMinor) || amountMinor <= 0) return;
   await tx.insert(vendorLedger).values({
     id: ulid(),
     vendorId: input.vendorId,
     type: "purchase_on_account",
-    amountMinor: input.amountMinor,
+    amountMinor,
     refType: "purchase_delivery",
     refId: input.deliveryId,
     dueDate: input.dueDate ?? null,
@@ -226,6 +236,7 @@ export async function reverseDeliveryCharges(
   tx: Tx,
   deliveryId: string,
   createdByUserId?: string | null,
+  note?: string | null,
 ): Promise<void> {
   const charges = await tx
     .select()
@@ -248,7 +259,7 @@ export async function reverseDeliveryCharges(
       amountMinor: -c.amountMinor,
       refType: "purchase_delivery",
       refId: deliveryId,
-      note: "delivery cancelled",
+      note: note?.trim() || "delivery cancelled",
       createdByUserId: createdByUserId ?? null,
     });
     vendorIds.add(c.vendorId);
@@ -273,12 +284,13 @@ export async function postPurchasePrepayment(
     createdByUserId?: string | null;
   },
 ): Promise<void> {
-  if (!isMoney(input.amountMinor) || input.amountMinor <= 0) return;
+  const amountMinor = roundMoney(input.amountMinor);
+  if (!isMoney(amountMinor) || amountMinor <= 0) return;
   await tx.insert(vendorLedger).values({
     id: ulid(),
     vendorId: input.vendorId,
     type: "payment",
-    amountMinor: -input.amountMinor,
+    amountMinor: -amountMinor,
     refType: "purchase",
     refId: input.purchaseId,
     note: input.note ?? null,
@@ -381,4 +393,120 @@ export async function listVendorLedger(
     .where(eq(vendorLedger.vendorId, vendorId))
     .orderBy(desc(vendorLedger.createdAt))
     .limit(Math.min(Math.max(limit, 1), 500));
+}
+
+// --- Vendor aliases & invoice name matching ---
+
+const normVendorName = (s: string) =>
+  s
+    .trim()
+    .toLowerCase()
+    .replace(/[.,]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+export function listVendorAliases(vendorId: string): Promise<VendorAlias[]> {
+  return db
+    .select()
+    .from(vendorAliases)
+    .where(eq(vendorAliases.vendorId, vendorId))
+    .orderBy(asc(vendorAliases.name));
+}
+
+export async function addVendorAlias(
+  vendorId: string,
+  name: string,
+): Promise<VendorAlias> {
+  await loadVendor(vendorId);
+  const trimmed = name.trim();
+  if (!trimmed) {
+    throw new VendorError("INVALID_INPUT", "alias name is required");
+  }
+
+  const existing = await listVendorAliases(vendorId);
+  const dup = existing.find(
+    (a) => a.name.toLowerCase() === trimmed.toLowerCase(),
+  );
+  if (dup) return dup;
+
+  const id = ulid();
+  await db.insert(vendorAliases).values({
+    id,
+    vendorId,
+    name: trimmed,
+  });
+  const row = await db.query.vendorAliases.findFirst({
+    where: eq(vendorAliases.id, id),
+  });
+  return row as VendorAlias;
+}
+
+export async function removeVendorAlias(id: string): Promise<void> {
+  const row = await db.query.vendorAliases.findFirst({
+    where: eq(vendorAliases.id, id),
+  });
+  if (!row) throw new VendorError("ALIAS_NOT_FOUND");
+  await db.delete(vendorAliases).where(eq(vendorAliases.id, id));
+}
+
+export interface VendorNameMatch {
+  matched: boolean;
+  matchedVia: "name" | "legal_name" | "alias" | null;
+  matchedValue: string | null;
+}
+
+/**
+ * Check whether an invoice's printed `vendorName` matches a vendor's display
+ * `name`, `legalName`, or any of its `vendor_aliases`. Case- and punctuation-
+ * insensitive ("PT. Nugraha Siti Kumala" matches "PT Nugraha Siti Kumala").
+ */
+export async function matchVendorIdentity(
+  vendorId: string,
+  invoiceVendorName: string,
+): Promise<VendorNameMatch> {
+  const vendor = await loadVendor(vendorId);
+  const target = normVendorName(invoiceVendorName);
+  if (!target) {
+    return { matched: false, matchedVia: null, matchedValue: null };
+  }
+  if (normVendorName(vendor.name) === target) {
+    return { matched: true, matchedVia: "name", matchedValue: vendor.name };
+  }
+  if (vendor.legalName && normVendorName(vendor.legalName) === target) {
+    return {
+      matched: true,
+      matchedVia: "legal_name",
+      matchedValue: vendor.legalName,
+    };
+  }
+  const aliases = await listVendorAliases(vendorId);
+  for (const a of aliases) {
+    if (normVendorName(a.name) === target) {
+      return { matched: true, matchedVia: "alias", matchedValue: a.name };
+    }
+  }
+  return { matched: false, matchedVia: null, matchedValue: null };
+}
+
+/**
+ * Resolve a printed vendor name across all vendors by `name`, `legalName`, or
+ * `vendor_aliases`. Returns the first matching vendor or null.
+ */
+export async function resolveVendorByName(
+  invoiceVendorName: string,
+): Promise<Vendor | null> {
+  const target = normVendorName(invoiceVendorName);
+  if (!target) return null;
+  const allVendors = await db.select().from(vendors);
+  for (const v of allVendors) {
+    if (normVendorName(v.name) === target) return v;
+    if (v.legalName && normVendorName(v.legalName) === target) return v;
+  }
+  const allAliases = await db.select().from(vendorAliases);
+  for (const a of allAliases) {
+    if (normVendorName(a.name) === target) {
+      return allVendors.find((v) => v.id === a.vendorId) ?? null;
+    }
+  }
+  return null;
 }

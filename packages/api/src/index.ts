@@ -2,6 +2,7 @@ import { Elysia } from "elysia";
 import { createYoga } from "graphql-yoga";
 import { businessLogoRoute } from "./http/business-logo-route.ts";
 import { catalogImportRoute } from "./http/catalog-import-route.ts";
+import { invoiceMemoryRoute } from "./http/invoice-memory-route.ts";
 import { invoiceRecognitionRoute } from "./http/invoice-recognition-route.ts";
 import { journalCsvRoute } from "./http/journal-csv-route.ts";
 import { orderReceiptRoute } from "./http/order-receipt-route.ts";
@@ -23,12 +24,13 @@ const app = new Elysia()
   .use(productImagesRoute)
   .use(catalogImportRoute)
   .use(invoiceRecognitionRoute)
+  .use(invoiceMemoryRoute)
   .use(businessLogoRoute)
   .use(purchasePdfRoute)
   .use(orderReceiptRoute)
   .use(journalCsvRoute)
   .mount(yoga)
-  .listen(env.port);
+  .listen({ port: env.port, hostname: process.env.RETALE_API_HOST ?? "0.0.0.0" });
 
 console.log(`retale-api listening on http://localhost:${env.port} (GraphQL at /graphql)`);
 

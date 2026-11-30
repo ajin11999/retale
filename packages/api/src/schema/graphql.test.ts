@@ -24,7 +24,7 @@ import { createCustomerSale } from "../services/order-service.ts";
 async function wipe(): Promise<void> {
   await db.execute(sql`SET FOREIGN_KEY_CHECKS = 0`);
   for (const t of [
-    "vendor_ledger", "vendors", "user_roles", "role_permissions", "roles",
+    "vendor_ledger", "vendor_aliases", "vendors", "user_roles", "role_permissions", "roles",
     "user_two_factor", "users",
     "order_payments", "order_items", "orders",
     "customer_ledger", "customer_prices", "customers",

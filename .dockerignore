@@ -32,3 +32,8 @@ uploads
 .env
 .env.*
 *.log
+
+# Local workstation documents and generated harness profiles.
+packages/cast/attachments
+packages/cast/.codex
+packages/cast/opencode.jsonc

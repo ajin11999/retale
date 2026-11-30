@@ -15,6 +15,7 @@ export * from "./purchases.ts";
 export * from "./deliveries.ts";
 export * from "./customers.ts";
 export * from "./pos.ts";
+export * from "./quick-picker.ts";
 export * from "./orders.ts";
 export * from "./tracking.ts";
 export * from "./transfers.ts";
@@ -27,3 +28,5 @@ export * from "./addresses.ts";
 export * from "./requisitions.ts";
 export * from "./rfqs.ts";
 export * from "./document-sequences.ts";
+
+export * from "./agent-workflows.ts";

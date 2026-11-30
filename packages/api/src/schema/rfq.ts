@@ -1,5 +1,7 @@
+import { GraphQLError } from "graphql";
 import { requirePermission } from "../lib/authz.ts";
 import type { GraphQLContext } from "../lib/context.ts";
+import { findRfqInvoiceReview } from "../services/invoice-review-service.ts";
 import * as rfqService from "../services/rfq-service.ts";
 
 export const typeDefs = /* GraphQL */ `
@@ -8,6 +10,8 @@ export const typeDefs = /* GraphQL */ `
   type RequestForQuotation {
     id: ID!
     rfqNumber: String!
+    purchaseId: ID
+    hasInvoiceReview: Boolean!
     vendorId: ID
     snapshotVendorName: String!
     date: String!
@@ -35,6 +39,7 @@ export const typeDefs = /* GraphQL */ `
     rfqId: ID!
     sectionId: ID
     requisitionItemId: ID
+    reorderSuggestionId: ID
     variantId: ID
     description: String
     qtyRequested: Float!
@@ -92,7 +97,7 @@ export const typeDefs = /* GraphQL */ `
       termsAndConditions: String
     ): RequestForQuotation!
 
-    deleteRfq(id: ID!): Boolean!
+    deleteRfq(id: ID!, draftOnly: Boolean = false): Boolean!
 
     createRfqSection(rfqId: ID!, name: String!): RfqSection!
     updateRfqSection(id: ID!, name: String!): RfqSection!
@@ -135,6 +140,8 @@ type RfqRow = Awaited<ReturnType<typeof rfqService.getRfq>>;
 
 export const resolvers = {
   RequestForQuotation: {
+    purchaseId: (r: RfqRow) => rfqService.findRfqPurchaseId(r.id),
+    hasInvoiceReview: async (r: RfqRow) => !!(await findRfqInvoiceReview(r.id)),
     createdAt: (r: RfqRow) => iso(r.createdAt),
     updatedAt: (r: RfqRow) => iso(r.updatedAt),
     sections: (parent: any) => rfqService.listSections(parent.id),
@@ -178,9 +185,14 @@ export const resolvers = {
       await requirePermission(ctx, "purchase.edit");
       return rfqService.updateRfq(args.id, args);
     },
-    deleteRfq: async (_: any, { id }: any, ctx: GraphQLContext) => {
+    deleteRfq: async (_: unknown, { id, draftOnly }: { id: string; draftOnly?: boolean | null }, ctx: GraphQLContext) => {
       await requirePermission(ctx, "purchase.edit");
-      await rfqService.deleteRfq(id);
+      try {
+        await rfqService.deleteRfq(id, draftOnly ?? false);
+      } catch (error) {
+        if (error instanceof rfqService.RfqError) throw new GraphQLError(error.message, { extensions: { code: error.code } });
+        throw error;
+      }
       return true;
     },
     createRfqSection: async (_: any, args: any, ctx: GraphQLContext) => {

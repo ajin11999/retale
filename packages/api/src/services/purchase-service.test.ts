@@ -10,11 +10,20 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { users } from "../db/schema/auth.ts";
+import { purchaseDeliveries, purchaseDeliveryItems } from "../db/schema/deliveries.ts";
+import { locations } from "../db/schema/locations.ts";
 import { products, productVariants } from "../db/schema/products.ts";
 import { purchaseItems, purchaseSections, purchases } from "../db/schema/purchases.ts";
+import { stockLocations } from "../db/schema/stock.ts";
 import { vendorLedger, vendors } from "../db/schema/vendors.ts";
 import { db } from "../lib/db.ts";
 import {
+  commitDelivery,
+  createDelivery,
+  createDeliveryItem,
+} from "./delivery-service.ts";
+import {
+  applyInvoiceReprice,
   cancelPurchase,
   clonePurchase,
   confirmPurchaseSend,
@@ -23,34 +32,51 @@ import {
   createPurchase,
   createSection,
   getPurchase,
+  invoiceTotalMinor,
   lastVendorCosts,
   listItems,
   listSections,
   listSends,
   markPurchasePaid,
+  previewInvoiceReprice,
   PurchaseError,
   type PurchaseErrorCode,
+  purchaseReceiptPreview,
   recordPurchaseSend,
+  repricePurchase,
   resourcePurchaseItems,
   unmappedLines,
 } from "./purchase-service.ts";
 import { setVendorVariantCode } from "./vendor-variant-code-service.ts";
-import { getVendor } from "./vendor-service.ts";
+import {
+  addVendorAlias,
+  createVendor,
+  getVendor,
+  listVendorAliases,
+  removeVendorAlias,
+  updateVendor,
+} from "./vendor-service.ts";
 
 let userId: string;
 
 async function wipe(): Promise<void> {
   await db.execute(sql`SET FOREIGN_KEY_CHECKS = 0`);
   for (const t of [
+    "stock_movements",
+    "stock_locations",
+    "purchase_delivery_items",
+    "purchase_deliveries",
     "purchase_sends",
     "purchase_items",
     "purchase_sections",
     "purchases",
     "vendor_ledger",
+    "vendor_aliases",
     "vendor_variant_codes",
     "product_variants",
     "products",
     "vendors",
+    "locations",
   ]) {
     await db.execute(sql.raw(`DELETE FROM \`${t}\``));
   }
@@ -942,5 +968,538 @@ describe("resourcePurchaseItems", () => {
       }),
       "INVALID_INPUT",
     );
+  });
+});
+
+describe("repricePurchase, receipt guards, and invoice matching", () => {
+  async function seedLocation(name = "Main Warehouse"): Promise<string> {
+    const id = ulid();
+    await db.insert(locations).values({ id, name });
+    return id;
+  }
+
+  test("repricing an unreceived PO updates totals and freight", async () => {
+    const vendorId = await seedVendor();
+    const v1 = await seedVariant();
+    const v2 = await seedVariant();
+
+    const po = await createPurchase({
+      vendorId,
+      date: "2026-10-20",
+      createdByUserId: userId,
+    });
+    const item1 = await createItem({
+      purchaseId: po.id,
+      variantId: v1,
+      description: "Bearing 6201",
+      qtyOrdered: 10,
+      unitCostMinor: 100,
+    });
+    const item2 = await createItem({
+      purchaseId: po.id,
+      variantId: v2,
+      description: "Bearing 6202",
+      qtyOrdered: 5,
+      unitCostMinor: 200,
+    });
+    const revBefore = (await getPurchase(po.id)).revision;
+
+    const res = await repricePurchase({
+      purchaseId: po.id,
+      lines: [
+        { itemId: item1.id, unitCostMinor: 120 }, // 10 × 120 = 1200
+        { itemId: item2.id, qty: 6, unitCostMinor: 250, taxPct: 11 }, // 6 × 250 = 1500
+      ],
+      costNodes: [{ description: "Courier freight", costMinor: 270 }],
+      reason: "Supplier invoice #INV-99 updated prices",
+      expectedTotalMinor: 2700,
+      userId,
+    });
+
+    expect(res.oldTotalMinor).toBe(2000);
+    expect(res.newTotalMinor).toBe(2700);
+    expect(res.totalDeltaMinor).toBe(700);
+    expect(res.oldFreightMinor).toBe(0);
+    expect(res.newFreightMinor).toBe(270);
+    expect(res.purchase.revision).toBe(revBefore + 1);
+    expect(res.purchase.memo).toContain("Supplier invoice #INV-99 updated prices");
+    expect(await invoiceTotalMinor(po.id)).toBe(2700);
+
+    // Freight (270) is allocated proportionally by line value:
+    // item1: 1200 / 2700 * 270 = 120 → landed = 1320 (unit 132)
+    // item2: 1500 / 2700 * 270 = 150 → landed = 1650 (unit 275)
+    const diff1 = res.lineDiffs.find((d) => d.itemId === item1.id)!;
+    const diff2 = res.lineDiffs.find((d) => d.itemId === item2.id)!;
+    expect(diff1.oldUnitCostMinor).toBe(100);
+    expect(diff1.newUnitCostMinor).toBe(120);
+    expect(diff1.newLandedUnitCostMinor).toBe(132);
+    expect(diff2.oldQty).toBe(5);
+    expect(diff2.newQty).toBe(6);
+    expect(diff2.newUnitCostMinor).toBe(250);
+    expect(diff2.newLandedUnitCostMinor).toBe(275);
+  });
+
+  test("repricing a received PO with freight: stock qty unchanged, landed costs updated, one live arrival, vendor ledger nets to new total", async () => {
+    const locationId = await seedLocation();
+    const vendorId = await seedVendor();
+    const courierId = await seedVendor();
+    const v1 = await seedVariant();
+    const v2 = await seedVariant();
+    const v3 = await seedVariant();
+
+    const po = await createPurchase({
+      vendorId,
+      date: "2026-10-20",
+      createdByUserId: userId,
+    });
+    const item1 = await createItem({
+      purchaseId: po.id,
+      variantId: v1,
+      description: "NSK 6203ZZ",
+      qtyOrdered: 10,
+      unitCostMinor: 40,
+    });
+    const item2 = await createItem({
+      purchaseId: po.id,
+      variantId: v2,
+      description: "NSK 6204ZZ",
+      qtyOrdered: 10,
+      unitCostMinor: 160,
+    });
+    const item3 = await createItem({
+      purchaseId: po.id,
+      variantId: v3,
+      description: "NSK 6205ZZ",
+      qtyOrdered: 10,
+      unitCostMinor: 400,
+    });
+
+    // Transit hop with 300 freight owed to courierId.
+    const transit = await createDelivery({
+      kind: "transit",
+      date: "2026-10-21",
+      purchaseId: po.id,
+      createdByUserId: userId,
+    });
+    await createDeliveryItem({
+      deliveryId: transit.id,
+      purchaseItemId: item1.id,
+      description: "NSK 6203ZZ",
+      qty: 10,
+      costMinor: 400,
+    });
+    await createDeliveryItem({
+      deliveryId: transit.id,
+      purchaseItemId: item2.id,
+      description: "NSK 6204ZZ",
+      qty: 10,
+      costMinor: 1600,
+    });
+    await createDeliveryItem({
+      deliveryId: transit.id,
+      purchaseItemId: item3.id,
+      description: "NSK 6205ZZ",
+      qty: 10,
+      costMinor: 4000,
+    });
+    await createDeliveryItem({
+      deliveryId: transit.id,
+      vendorId: courierId,
+      description: "Sea freight",
+      costMinor: 300,
+    });
+    await commitDelivery(transit.id, userId);
+
+    // Arrival with 300 local freight owed to courierId.
+    const arrival = await createDelivery({
+      kind: "arrival",
+      date: "2026-10-22",
+      targetLocationId: locationId,
+      purchaseId: po.id,
+      createdByUserId: userId,
+    });
+    await createDeliveryItem({
+      deliveryId: arrival.id,
+      purchaseItemId: item1.id,
+      description: "NSK 6203ZZ",
+      qty: 10,
+      costMinor: 400,
+    });
+    await createDeliveryItem({
+      deliveryId: arrival.id,
+      purchaseItemId: item2.id,
+      description: "NSK 6204ZZ",
+      qty: 10,
+      costMinor: 1600,
+    });
+    await createDeliveryItem({
+      deliveryId: arrival.id,
+      purchaseItemId: item3.id,
+      description: "NSK 6205ZZ",
+      qty: 10,
+      costMinor: 4000,
+    });
+    await createDeliveryItem({
+      deliveryId: arrival.id,
+      vendorId: courierId,
+      description: "Local trucking",
+      costMinor: 300,
+    });
+    await commitDelivery(arrival.id, userId);
+
+    expect((await getPurchase(po.id)).status).toBe("complete");
+    expect((await getVendor(vendorId)).balanceMinor).toBe(6000);
+    expect((await getVendor(courierId)).balanceMinor).toBe(600);
+
+    // Reprice:
+    // Line 1: 10 × 50.00 = 500
+    // Line 2: 10 × 200.00 = 2000
+    // Line 3: 10 × 500.00 = 5000
+    // Total = 7500.
+    // Total freight across transit (300) + arrival (300) = 600:
+    // Line 1 share: 500/7500 * 600 = 40 -> landed = 540, unit = 54
+    // Line 2 share: 2000/7500 * 600 = 160 -> landed = 2160, unit = 216
+    // Line 3 share: 5000/7500 * 600 = 400 -> landed = 5400, unit = 540
+    const res = await repricePurchase({
+      purchaseId: po.id,
+      lines: [
+        { itemId: item1.id, unitCostMinor: 50 },
+        { itemId: item2.id, unitCostMinor: 200 },
+        { itemId: item3.id, unitCostMinor: 500 },
+      ],
+      reason: "PT. NSK final tax invoice adjustment",
+      expectedTotalMinor: 7500,
+      userId,
+    });
+
+    expect(res.oldTotalMinor).toBe(6000);
+    expect(res.newTotalMinor).toBe(7500);
+    expect(res.totalDeltaMinor).toBe(1500);
+    expect(res.supersededDeliveryIds).toContain(arrival.id);
+    expect(res.supersededDeliveryIds).toContain(transit.id);
+    expect(res.purchase.status).toBe("complete");
+
+    // Stock quantities unchanged (10 each).
+    const slRows = await db.select().from(stockLocations);
+    const qtyByVar = new Map(slRows.map((r) => [r.variantId, r.qty]));
+    expect(qtyByVar.get(v1)).toBe(10);
+    expect(qtyByVar.get(v2)).toBe(10);
+    expect(qtyByVar.get(v3)).toBe(10);
+
+    // Landed costs updated on variants.
+    const pvRows = await db.select().from(productVariants);
+    const costByVar = new Map(pvRows.map((r) => [r.id, r.costMinor]));
+    expect(costByVar.get(v1)).toBe(54);
+    expect(costByVar.get(v2)).toBe(216);
+    expect(costByVar.get(v3)).toBe(540);
+
+    // Diffs reflect landed unit cost deltas.
+    const d1 = res.lineDiffs.find((d) => d.itemId === item1.id)!;
+    const d2 = res.lineDiffs.find((d) => d.itemId === item2.id)!;
+    const d3 = res.lineDiffs.find((d) => d.itemId === item3.id)!;
+    expect(d1.oldLandedUnitCostMinor).toBe(44);
+    expect(d1.newLandedUnitCostMinor).toBe(54);
+    expect(d1.landedUnitCostDeltaMinor).toBe(10);
+    expect(d2.oldLandedUnitCostMinor).toBe(176);
+    expect(d2.newLandedUnitCostMinor).toBe(216);
+    expect(d3.oldLandedUnitCostMinor).toBe(440);
+    expect(d3.newLandedUnitCostMinor).toBe(540);
+
+    // Exactly one live arrival and one live transit hop; superseded ones are cancelled.
+    const allDel = await db.select().from(purchaseDeliveries);
+    const liveArr = allDel.filter((d) => d.kind === "arrival" && d.status === "delivered");
+    const cancelledArr = allDel.filter(
+      (d) => d.kind === "arrival" && d.status === "cancelled",
+    );
+    expect(liveArr).toHaveLength(1);
+    expect(cancelledArr).toHaveLength(1);
+    expect(cancelledArr[0]!.id).toBe(arrival.id);
+    expect(liveArr[0]!.date).toBe("2026-10-22");
+
+    // Vendor ledger nets to the new total (7500), courier ledger nets to 600.
+    expect((await getVendor(vendorId)).balanceMinor).toBe(7500);
+    expect((await getVendor(courierId)).balanceMinor).toBe(600);
+    const vLedger = await db
+      .select()
+      .from(vendorLedger)
+      .where(eq(vendorLedger.vendorId, vendorId));
+    const netLedgerSum = vLedger.reduce((s, r) => s + r.amountMinor, 0);
+    expect(netLedgerSum).toBe(7500);
+  });
+
+  test("expectedTotalMinor mismatch throws TOTAL_MISMATCH with exact diff and changes nothing", async () => {
+    const vendorId = await seedVendor();
+    const v1 = await seedVariant();
+    const po = await createPurchase({
+      vendorId,
+      date: "2026-10-20",
+      createdByUserId: userId,
+    });
+    const item = await createItem({
+      purchaseId: po.id,
+      variantId: v1,
+      qtyOrdered: 5,
+      unitCostMinor: 100,
+    });
+    const revBefore = (await getPurchase(po.id)).revision;
+
+    const err = await repricePurchase({
+      purchaseId: po.id,
+      lines: [{ itemId: item.id, unitCostMinor: 120 }], // 5 × 120 = 600
+      reason: "Mismatch test",
+      expectedTotalMinor: 599.99,
+      userId,
+    }).then(
+      () => null,
+      (e: unknown) => e,
+    );
+
+    expect(err).toBeInstanceOf(PurchaseError);
+    expect((err as PurchaseError).code).toBe("TOTAL_MISMATCH");
+    expect((err as PurchaseError).message).toContain("+0.01");
+
+    // Nothing changed on the PO or its line.
+    expect((await getPurchase(po.id)).revision).toBe(revBefore);
+    expect((await listItems(po.id))[0]!.unitCostMinor).toBe(100);
+  });
+
+  test("invoice preview matches by vendor code, flags unmatched lines, and computes roundingDeltaMinor", async () => {
+    const vendorId = await seedVendor();
+    const v1 = await seedVariant();
+    const v2 = await seedVariant();
+    await setVendorVariantCode({ vendorId, variantId: v1, code: "NSK-6205ZZ" });
+
+    const po = await createPurchase({
+      vendorId,
+      date: "2026-10-20",
+      createdByUserId: userId,
+    });
+    const item1 = await createItem({
+      purchaseId: po.id,
+      variantId: v1,
+      description: "Ball Bearing 6205",
+      qtyOrdered: 3,
+      unitCostMinor: 30,
+    });
+    const item2 = await createItem({
+      purchaseId: po.id,
+      variantId: v2,
+      description: "Pillow Block UCP204",
+      qtyOrdered: 2,
+      unitCostMinor: 100,
+    });
+
+    const preview = await previewInvoiceReprice(po.id, {
+      number: "INV-2026-100",
+      date: "2026-10-21",
+      vendorName: "Acme Supply",
+      freightMinor: 50,
+      lines: [
+        // Matches item1 via vendor_variant_codes; 3 × 33.33 = 99.99 vs printed 100.00 -> +0.01 roundingDeltaMinor
+        {
+          vendorCode: "NSK-6205ZZ",
+          qty: 3,
+          unitCostMinor: 33.33,
+          lineTotalMinor: 100,
+        },
+        // Matches item2 via fallback description
+        {
+          vendorCode: "Pillow Block UCP204",
+          qty: 2,
+          unitCostMinor: 110,
+          lineTotalMinor: 220,
+        },
+        // Unmatched line
+        {
+          vendorCode: "UNKNOWN-PART-999",
+          qty: 1,
+          unitCostMinor: 50,
+          lineTotalMinor: 50,
+        },
+      ],
+    });
+
+    expect(preview.vendorMatched).toBe(true);
+    expect(preview.vendorWarning).toBeNull();
+    expect(preview.matchedLines).toHaveLength(2);
+    expect(preview.matchedLines[0]!.itemId).toBe(item1.id);
+    expect(preview.matchedLines[0]!.matchedVia).toBe("vendor_code");
+    expect(preview.matchedLines[0]!.unitCostDiffMinor).toBe(3.33);
+    expect(preview.matchedLines[0]!.lineRoundingDeltaMinor).toBe(0.01);
+    expect(preview.matchedLines[1]!.itemId).toBe(item2.id);
+    expect(preview.matchedLines[1]!.matchedVia).toBe("description");
+
+    expect(preview.unmatchedLines).toHaveLength(1);
+    expect(preview.unmatchedLines[0]!.vendorCode).toBe("UNKNOWN-PART-999");
+
+    // Recomputed: 99.99 + 220 + 50 = 369.99; Printed: 100 + 220 + 50 = 370.00 -> roundingDeltaMinor = 0.01
+    expect(preview.recomputedTotalMinor).toBe(369.99);
+    expect(preview.invoiceTotalMinor).toBe(370);
+    expect(preview.roundingDeltaMinor).toBe(0.01);
+    expect(preview.canApply).toBe(false);
+  });
+
+  test("alias matching: invoice vendorName resolves through vendor_aliases and legalName, warns when unmatched, and applyInvoiceReprice applies through repricePurchase", async () => {
+    const nsk = await createVendor({
+      name: "PT. NSK",
+      legalName: "PT. NSK Bearings Indonesia",
+      createdByUserId: userId,
+    });
+    const alias = await addVendorAlias(nsk.id, "PT. Nugraha Siti Kumala");
+    expect((await listVendorAliases(nsk.id)).map((a) => a.name)).toEqual([
+      "PT. Nugraha Siti Kumala",
+    ]);
+
+    const v1 = await seedVariant();
+    await setVendorVariantCode({ vendorId: nsk.id, variantId: v1, code: "6304DDU" });
+
+    const po = await createPurchase({
+      vendorId: nsk.id,
+      date: "2026-10-20",
+      createdByUserId: userId,
+    });
+    await createItem({
+      purchaseId: po.id,
+      variantId: v1,
+      description: "Bearing 6304DDU",
+      qtyOrdered: 4,
+      unitCostMinor: 100,
+    });
+
+    // 1. Resolves through vendor_aliases.
+    const aliasPreview = await previewInvoiceReprice(po.id, {
+      number: "FAK-001",
+      date: "2026-10-22",
+      vendorName: "PT. Nugraha Siti Kumala",
+      lines: [{ vendorCode: "6304DDU", qty: 4, unitCostMinor: 125 }],
+    });
+    expect(aliasPreview.vendorMatched).toBe(true);
+    expect(aliasPreview.vendorMatchVia).toBe("alias");
+    expect(aliasPreview.vendorWarning).toBeNull();
+    expect(aliasPreview.canApply).toBe(true);
+
+    // 2. Resolves through legalName.
+    const legalPreview = await previewInvoiceReprice(po.id, {
+      number: "FAK-001",
+      date: "2026-10-22",
+      vendorName: "PT. NSK Bearings Indonesia",
+      lines: [{ vendorCode: "6304DDU", qty: 4, unitCostMinor: 125 }],
+    });
+    expect(legalPreview.vendorMatched).toBe(true);
+    expect(legalPreview.vendorMatchVia).toBe("legal_name");
+    expect(legalPreview.vendorWarning).toBeNull();
+
+    // 3. Warns when vendorName matches neither name, legalName, nor alias, but does not block.
+    const strangerPreview = await previewInvoiceReprice(po.id, {
+      number: "FAK-001",
+      date: "2026-10-22",
+      vendorName: "CV. Sumber Makmur",
+      lines: [{ vendorCode: "6304DDU", qty: 4, unitCostMinor: 125 }],
+    });
+    expect(strangerPreview.vendorMatched).toBe(false);
+    expect(strangerPreview.vendorWarning).toContain("CV. Sumber Makmur");
+    expect(strangerPreview.canApply).toBe(true);
+
+    // 4. applyInvoiceReprice applies the preview through repricePurchase.
+    const applied = await applyInvoiceReprice({
+      purchaseId: po.id,
+      invoice: {
+        number: "FAK-001",
+        date: "2026-10-22",
+        vendorName: "PT. Nugraha Siti Kumala",
+        freightMinor: 40,
+        lines: [{ vendorCode: "6304DDU", qty: 4, unitCostMinor: 125 }],
+      },
+      reason: "Applied invoice FAK-001",
+      userId,
+    });
+    expect(applied.newTotalMinor).toBe(500);
+    expect(applied.newFreightMinor).toBe(40);
+    expect(applied.purchase.sourceDocument).toBe("FAK-001");
+
+    // Clean up alias & update legalName.
+    await removeVendorAlias(alias.id);
+    expect(await listVendorAliases(nsk.id)).toHaveLength(0);
+    const updatedVendor = await updateVendor(nsk.id, { legalName: null });
+    expect(updatedVendor.legalName).toBeNull();
+  });
+
+  test("repricing a received PO when pre-existing stock existed unwinds old receipt cost before blending new landed cost", async () => {
+    const locationId = await seedLocation();
+    const vendorId = await seedVendor();
+    const productId = ulid();
+    const variantId = ulid();
+    await db.insert(products).values({
+      id: productId,
+      name: "Bearing 6000",
+      priceMode: "tax_exclusive",
+    });
+    // Pre-existing stock: 10 units at unit cost 100.
+    await db.insert(productVariants).values({
+      id: variantId,
+      productId,
+      sku: `SKU-${variantId}`,
+      priceMinor: 500,
+      totalQty: 10,
+      costMinor: 100,
+    });
+    await db.insert(stockLocations).values({
+      id: ulid(),
+      variantId,
+      locationId,
+      qty: 10,
+    });
+
+    const po = await createPurchase({
+      vendorId,
+      date: "2026-10-20",
+      createdByUserId: userId,
+    });
+    const item = await createItem({
+      purchaseId: po.id,
+      variantId,
+      description: "Bearing 6000",
+      qtyOrdered: 10,
+      unitCostMinor: 200,
+    });
+
+    const arrival = await createDelivery({
+      kind: "arrival",
+      date: "2026-10-21",
+      targetLocationId: locationId,
+      purchaseId: po.id,
+      createdByUserId: userId,
+    });
+    await createDeliveryItem({
+      deliveryId: arrival.id,
+      purchaseItemId: item.id,
+      description: "Bearing 6000",
+      qty: 10,
+      costMinor: 2000,
+    });
+    await commitDelivery(arrival.id, userId);
+
+    // After first receipt: 10 @ 100 + 10 @ 200 = 20 @ 150.
+    const afterFirst = await db.query.productVariants.findFirst({
+      where: eq(productVariants.id, variantId),
+    });
+    expect(afterFirst?.totalQty).toBe(20);
+    expect(afterFirst?.costMinor).toBe(150);
+
+    // Reprice the PO line from 200 to 300:
+    // True blended WAC should be (10 @ 100 + 10 @ 300) / 20 = 200.
+    await repricePurchase({
+      purchaseId: po.id,
+      lines: [{ itemId: item.id, unitCostMinor: 300 }],
+      reason: "Corrected unit price to 300",
+      expectedTotalMinor: 3000,
+      userId,
+    });
+
+    const afterReprice = await db.query.productVariants.findFirst({
+      where: eq(productVariants.id, variantId),
+    });
+    expect(afterReprice?.totalQty).toBe(20);
+    expect(afterReprice?.costMinor).toBe(200);
   });
 });

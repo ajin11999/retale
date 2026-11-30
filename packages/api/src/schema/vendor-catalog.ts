@@ -7,12 +7,14 @@
 import { GraphQLError } from "graphql";
 import { requirePermission } from "../lib/authz.ts";
 import type { GraphQLContext } from "../lib/context.ts";
+import { WorkflowError } from "../services/agent-service.ts";
 import { checkLlmHealth } from "../services/catalog-extract-service.ts";
 import {
   confirmCatalogImport,
   type AcceptedCatalogRow,
 } from "../services/catalog-import-service.ts";
 import * as catalog from "../services/vendor-catalog-service.ts";
+import * as tasks from "../services/catalog-task-service.ts";
 import * as vendorService from "../services/vendor-service.ts";
 
 export const typeDefs = /* GraphQL */ `
@@ -90,6 +92,127 @@ export const typeDefs = /* GraphQL */ `
     skipped: Int!
   }
 
+  type CatalogTaskSummary {
+    id: ID!
+    vendorId: ID!
+    vendorName: String!
+    fileName: String!
+    status: String!
+    modelUsed: String
+    createdAt: String!
+    revision: Int!
+    running: Boolean!
+  }
+
+  type CatalogTaskVendor { id: ID!, name: String! }
+
+  type CatalogTaskEvent {
+    id: ID!
+    kind: String!
+    message: String!
+    author: String
+    revision: Int
+    createdAt: String!
+  }
+
+  type CatalogTaskRow {
+    key: String!
+    vendorCode: String!
+    name: String!
+    unitText: String!
+    priceMinor: Float
+    moq: Int
+    note: String!
+    selected: Boolean!
+    excluded: Boolean
+    priceCorrected: Boolean
+    matchedItemId: ID
+    matchedName: String
+    oldPriceMinor: Float
+    issues: [String!]!
+    source: CatalogWorkbookSource
+  }
+
+  type CatalogWorkbookSource { sheet: String!, row: Int!, priceCell: String! }
+  type CatalogWorkbookSheet { name: String!, firstRow: Int!, lastRow: Int!, headerRow: Int!, looksLikePricelist: Boolean! }
+  type CatalogWorkbookColumn { column: String!, label: String! }
+  type CatalogWorkbookCell { column: String!, text: String! }
+  type CatalogWorkbookSample { row: Int!, values: [CatalogWorkbookCell!]! }
+
+  type CatalogWorkbookMapping {
+    sheet: String!
+    headerRow: Int!
+    firstRow: Int!
+    lastRow: Int
+    vendorCode: String!
+    name: String
+    unit: String
+    price: String!
+    moq: String
+    pack: String
+    defaultUnit: String
+  }
+
+  input CatalogWorkbookMappingInput {
+    sheet: String!
+    headerRow: Int!
+    firstRow: Int!
+    lastRow: Int
+    vendorCode: String!
+    name: String
+    unit: String
+    price: String!
+    moq: String
+    pack: String
+    defaultUnit: String
+  }
+
+  type CatalogWorkbookPreview {
+    sheets: [CatalogWorkbookSheet!]!
+    sheet: String!
+    columns: [CatalogWorkbookColumn!]!
+    sample: [CatalogWorkbookSample!]!
+    suggested: CatalogWorkbookMapping!
+    requiresMapping: Boolean!
+  }
+
+  type CatalogWorkbookSuggestion { mapping: CatalogWorkbookMapping!, message: String! }
+
+  input CatalogTaskRowEdit {
+    key: String!
+    vendorCode: String!
+    name: String!
+    unitText: String!
+    priceMinor: Float
+    moq: Int
+    note: String!
+    selected: Boolean!
+  }
+
+  type CatalogTaskReview { rows: [CatalogTaskRow!]!, warnings: [String!]! }
+
+  type CatalogTask {
+    id: ID!
+    vendorId: ID!
+    vendorName: String!
+    fileName: String!
+    status: String!
+    modelUsed: String
+    createdAt: String!
+    revision: Int!
+    running: Boolean!
+    activeRunId: ID
+    errorMessage: String
+    acceptsCorrections: Boolean!
+    isWorkbook: Boolean!
+    workbookMapping: CatalogWorkbookMapping
+    approvalCount: Int!
+    question: String
+    rows: [CatalogTaskRow!]!
+    warnings: [String!]!
+    events: [CatalogTaskEvent!]!
+  }
+
   extend type Query {
     "Reference pricelist rows for a vendor."
     catalogItems(vendorId: ID!, search: String, includeArchived: Boolean): [VendorCatalogItem!]!
@@ -102,6 +225,11 @@ export const typeDefs = /* GraphQL */ `
     catalogImports(vendorId: ID!): [VendorCatalogImport!]!
     "True when the configured LLM endpoint answers (Settings page probe)."
     llmHealth: Boolean!
+    catalogTasks: [CatalogTaskSummary!]!
+    catalogTaskVendors: [CatalogTaskVendor!]!
+    catalogTask(id: ID!): CatalogTask!
+    catalogTaskRevision(id: ID!, revision: Int!): CatalogTaskReview!
+    catalogWorkbook(id: ID!, sheet: String, headerRow: Int): CatalogWorkbookPreview!
   }
 
   extend type Mutation {
@@ -142,16 +270,33 @@ export const typeDefs = /* GraphQL */ `
     items (price change appends history), rows without create new ones.
     """
     confirmCatalogImport(importId: ID!, vendorId: ID!, rows: [CatalogImportRowInput!]!): CatalogImportResult!
+    saveCatalogTaskReview(id: ID!, revision: Int!, rows: [CatalogTaskRowEdit!]!): CatalogTask!
+    runCatalogTask(id: ID!, revision: Int!, correction: String): CatalogTask!
+    cancelCatalogTask(id: ID!, runId: ID!): CatalogTask!
+    deleteCatalogTask(id: ID!, revision: Int!): Boolean!
+    suggestCatalogWorkbookMapping(id: ID!, mapping: CatalogWorkbookMappingInput!, instruction: String!): CatalogWorkbookSuggestion!
+    mapCatalogWorkbook(id: ID!, revision: Int!, mapping: CatalogWorkbookMappingInput!, correction: String): CatalogTask!
+    applyCatalogTask(id: ID!, revision: Int!): CatalogTask!
+    sendCatalogTaskMessage(id: ID!, revision: Int!, message: String!): CatalogTask!
   }
 `;
 
 /** Map a VendorCatalogError to a GraphQLError; rethrow anything else. */
 function asGraphQLError(e: unknown): never {
-  if (e instanceof catalog.VendorCatalogError) {
+  if (e instanceof catalog.VendorCatalogError || e instanceof WorkflowError) {
     throw new GraphQLError(e.message, { extensions: { code: e.code } });
   }
   throw e;
 }
+
+async function catalogTaskAction<T>(ctx: GraphQLContext, action: (userId: string) => Promise<T>) {
+  const { userId } = await requirePermission(ctx, "vendor.catalog.import");
+  try { return await action(userId); }
+  catch (error) { asGraphQLError(error); }
+}
+
+type CatalogTaskRevisionArgs = { id: string; revision: number };
+type WorkbookMapping = Parameters<typeof tasks.suggestCatalogWorkbookMapping>[1];
 
 const iso = (v: Date | string | null | undefined): string | null =>
   v ? new Date(v).toISOString() : null;
@@ -184,6 +329,13 @@ export const resolvers = {
   },
 
   Query: {
+    catalogTasks: (_: unknown, __: unknown, ctx: GraphQLContext) => catalogTaskAction(ctx, tasks.listCatalogTasks),
+    catalogTaskVendors: (_: unknown, __: unknown, ctx: GraphQLContext) => catalogTaskAction(ctx, () => vendorService.listVendors()),
+    catalogTask: (_: unknown, { id }: { id: string }, ctx: GraphQLContext) => catalogTaskAction(ctx, () => tasks.getCatalogTask(id)),
+    catalogTaskRevision: (_: unknown, { id, revision }: CatalogTaskRevisionArgs, ctx: GraphQLContext) =>
+      catalogTaskAction(ctx, () => tasks.getCatalogTaskRevision(id, revision)),
+    catalogWorkbook: (_: unknown, args: { id: string; sheet?: string; headerRow?: number }, ctx: GraphQLContext) =>
+      catalogTaskAction(ctx, () => tasks.getCatalogWorkbook(args.id, args.sheet, args.headerRow)),
     catalogItems: async (
       _: unknown,
       args: { vendorId: string; search?: string; includeArchived?: boolean },
@@ -222,6 +374,25 @@ export const resolvers = {
   },
 
   Mutation: {
+    saveCatalogTaskReview: (_: unknown, args: CatalogTaskRevisionArgs & { rows: Parameters<typeof tasks.saveCatalogTaskReview>[2] }, ctx: GraphQLContext) =>
+      catalogTaskAction(ctx, (userId) => tasks.saveCatalogTaskReview(args.id, args.revision, args.rows, userId)),
+    runCatalogTask: (_: unknown, args: CatalogTaskRevisionArgs & { correction?: string | null }, ctx: GraphQLContext) =>
+      catalogTaskAction(ctx, (userId) => tasks.runCatalogTask(args.id, args.revision, args.correction ?? null, userId)),
+    cancelCatalogTask: (_: unknown, { id, runId }: { id: string; runId: string }, ctx: GraphQLContext) =>
+      catalogTaskAction(ctx, (userId) => tasks.cancelCatalogTask(id, runId, userId)),
+    deleteCatalogTask: (_: unknown, { id, revision }: CatalogTaskRevisionArgs, ctx: GraphQLContext) =>
+      catalogTaskAction(ctx, async () => {
+        await tasks.deleteCatalogTask(id, revision);
+        return true;
+      }),
+    suggestCatalogWorkbookMapping: (_: unknown, args: { id: string; mapping: WorkbookMapping; instruction: string }, ctx: GraphQLContext) =>
+      catalogTaskAction(ctx, () => tasks.suggestCatalogWorkbookMapping(args.id, args.mapping, args.instruction)),
+    mapCatalogWorkbook: (_: unknown, args: CatalogTaskRevisionArgs & { mapping: WorkbookMapping; correction?: string | null }, ctx: GraphQLContext) =>
+      catalogTaskAction(ctx, (userId) => tasks.runCatalogTask(args.id, args.revision, args.correction ?? null, userId, args.mapping)),
+    applyCatalogTask: (_: unknown, { id, revision }: CatalogTaskRevisionArgs, ctx: GraphQLContext) =>
+      catalogTaskAction(ctx, (userId) => tasks.applyCatalogTask(id, revision, userId)),
+    sendCatalogTaskMessage: (_: unknown, { id, revision, message }: CatalogTaskRevisionArgs & { message: string }, ctx: GraphQLContext) =>
+      catalogTaskAction(ctx, (userId) => tasks.sendCatalogTaskMessage(id, revision, message, userId)),
     createCatalogItem: async (
       _: unknown,
       args: {

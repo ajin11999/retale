@@ -32,7 +32,7 @@ function applyEnvFile(path: string): void {
 // directory; fall back to cwd when `import.meta.dir` is unavailable — e.g.
 // drizzle-kit bundles the config with esbuild, where it is undefined.
 let dir = import.meta.dir || process.cwd();
-for (let depth = 0; depth < 8; depth++) {
+for (let depth = 0; !process.env.RETALE_SKIP_ROOT_ENV && depth < 8; depth++) {
   const candidate = join(dir, ".env");
   if (existsSync(candidate)) {
     applyEnvFile(candidate);

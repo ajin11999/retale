@@ -38,6 +38,8 @@
       rfq(id: $id) {
         id
         rfqNumber
+        hasInvoiceReview
+        purchaseId
         vendorId
         snapshotVendorName
         date
@@ -1106,6 +1108,10 @@
           </Button>
         </a>
 
+        {#if rfq.purchaseId}
+          <Button variant="outline" size="sm" onclick={() => goto(`/purchases/${rfq.purchaseId}`)}>Open linked PO</Button>
+        {/if}
+
         {#if isEditable}
           {#if rfq.status === "draft"}
             <Button
@@ -1127,14 +1133,18 @@
             </Button>
           {/if}
 
-          <Button
-            size="sm"
-            class="bg-emerald-600 hover:bg-emerald-700 text-white"
-            disabled={busy || rawItems.length === 0}
-            onclick={convertToPO}
-          >
-            <ArrowRight class="mr-1.5 size-4" /> {t("rfqs.awardConvert")}
-          </Button>
+          {#if rfq.hasInvoiceReview}
+            <p class="text-sm text-muted-foreground">{t("rfqs.savedInvoiceReview")}</p>
+          {:else}
+            <Button
+              size="sm"
+              class="bg-emerald-600 hover:bg-emerald-700 text-white"
+              disabled={busy || rawItems.length === 0}
+              onclick={convertToPO}
+            >
+              <ArrowRight class="mr-1.5 size-4" /> {t("rfqs.awardConvert")}
+            </Button>
+          {/if}
 
           <Button
             variant="outline"

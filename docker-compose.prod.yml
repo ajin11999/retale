@@ -38,6 +38,9 @@ services:
       context: .
       dockerfile: packages/api/Dockerfile
     restart: unless-stopped
+    env_file:
+      - path: .env.prod.agents
+        required: false
     environment:
       DATABASE_URL: mysql://retale:${MARIADB_PASSWORD}@mariadb:3306/retale
       JWT_SIGNING_KEY: ${JWT_SIGNING_KEY:?missing JWT_SIGNING_KEY — pass --env-file .env.prod to compose}
@@ -59,6 +62,7 @@ services:
     restart: unless-stopped
     environment:
       GRAPHQL_URL: http://api:3000/graphql
+      BODY_SIZE_LIMIT: 16M
       # Derive the origin from Caddy's forwarded headers instead of pinning one
       # host: the console is served on both https://localhost and https://HOST_IP
       # (see deploy/Caddyfile), and a single ORIGIN makes SvelteKit's CSRF guard

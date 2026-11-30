@@ -38,8 +38,8 @@ class GraphQLService {
   }
 
   /// (Re)build the client against the current [AppConfig] endpoint.
-  void rebuild() {
-    final httpLink = HttpLink(AppConfig.instance.graphqlEndpoint);
+  void rebuild({Link? transport}) {
+    final link = transport ?? HttpLink(AppConfig.instance.graphqlEndpoint);
     final authLink = AuthLink(
       getToken: () async {
         final token = await tokenProvider?.call();
@@ -47,7 +47,7 @@ class GraphQLService {
       },
     );
     _client = GraphQLClient(
-      link: authLink.concat(httpLink),
+      link: authLink.concat(link),
       cache: GraphQLCache(store: InMemoryStore()),
       defaultPolicies: DefaultPolicies(
         query: Policies(fetch: FetchPolicy.networkOnly),

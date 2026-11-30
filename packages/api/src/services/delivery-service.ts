@@ -17,6 +17,7 @@ import { purchaseItems, purchases } from "../db/schema/purchases.ts";
 import { vendors } from "../db/schema/vendors.ts";
 import { db } from "../lib/db.ts";
 import { allocateProportional, isMoney, roundMoney } from "../lib/money.ts";
+import { PurchaseError } from "./purchase-service.ts";
 import { recordMovement } from "./stock-service.ts";
 import {
   postPurchaseOnAccount,
@@ -54,8 +55,8 @@ type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 // --- Loads ---
 
-async function loadDelivery(id: string): Promise<Delivery> {
-  const row = await db.query.purchaseDeliveries.findFirst({
+async function loadDelivery(id: string, exec: typeof db | Tx = db): Promise<Delivery> {
+  const row = await exec.query.purchaseDeliveries.findFirst({
     where: eq(purchaseDeliveries.id, id),
   });
   if (!row) throw new DeliveryError("DELIVERY_NOT_FOUND");
@@ -64,8 +65,8 @@ async function loadDelivery(id: string): Promise<Delivery> {
 
 export { loadDelivery as getDelivery };
 
-async function loadItem(id: string): Promise<DeliveryItem> {
-  const row = await db.query.purchaseDeliveryItems.findFirst({
+async function loadItem(id: string, exec: typeof db | Tx = db): Promise<DeliveryItem> {
+  const row = await exec.query.purchaseDeliveryItems.findFirst({
     where: eq(purchaseDeliveryItems.id, id),
   });
   if (!row) throw new DeliveryError("ITEM_NOT_FOUND");
@@ -132,17 +133,21 @@ export function listDeliveries(
     .orderBy(desc(purchaseDeliveries.date), desc(purchaseDeliveries.createdAt));
 }
 
-export async function createDelivery(input: {
-  /** Immutable after creation. Defaults to arrival (the warehouse receipt). */
-  kind?: Delivery["kind"];
-  date: string;
-  biller?: string | null;
-  /** Required for an arrival; must be absent for a transit hop. */
-  targetLocationId?: string | null;
-  /** Set only when the delivery is a receiving check for a single purchase. */
-  purchaseId?: string | null;
-  createdByUserId: string;
-}): Promise<Delivery> {
+export async function createDelivery(
+  input: {
+    /** Immutable after creation. Defaults to arrival (the warehouse receipt). */
+    kind?: Delivery["kind"];
+    date: string;
+    biller?: string | null;
+    /** Required for an arrival; must be absent for a transit hop. */
+    targetLocationId?: string | null;
+    /** Set only when the delivery is a receiving check for a single purchase. */
+    purchaseId?: string | null;
+    createdByUserId: string;
+  },
+  tx?: Tx,
+): Promise<Delivery> {
+  const exec = tx ?? db;
   const kind = input.kind ?? "arrival";
   if (!input.date?.trim()) throw new DeliveryError("INVALID_INPUT", "date is required");
   if (kind === "transit") {
@@ -153,14 +158,14 @@ export async function createDelivery(input: {
     if (input.targetLocationId == null) {
       throw new DeliveryError("INVALID_INPUT", "an arrival delivery needs a target location");
     }
-    const location = await db.query.locations.findFirst({
+    const location = await exec.query.locations.findFirst({
       where: eq(locations.id, input.targetLocationId),
     });
     if (!location) throw new DeliveryError("LOCATION_NOT_FOUND");
   }
 
   const id = ulid();
-  await db.insert(purchaseDeliveries).values({
+  await exec.insert(purchaseDeliveries).values({
     id,
     kind,
     date: input.date,
@@ -169,7 +174,7 @@ export async function createDelivery(input: {
     purchaseId: input.purchaseId ?? null,
     createdByUserId: input.createdByUserId,
   });
-  return loadDelivery(id);
+  return loadDelivery(id, exec);
 }
 
 /** Edit the delivery header. Allowed only while the delivery is a draft. */
@@ -225,18 +230,22 @@ export async function deleteDelivery(id: string): Promise<void> {
 
 // --- Cost tree ---
 
-export async function createDeliveryItem(input: {
-  deliveryId: string;
-  parentItemId?: string | null;
-  purchaseItemId?: string | null;
-  description: string;
-  qty?: number | null;
-  costMinor: number;
-  /** Expedition this cost node is owed to. Cost nodes (no purchaseItemId) only. */
-  vendorId?: string | null;
-  sortOrder?: number;
-}): Promise<DeliveryItem> {
-  const delivery = await loadDelivery(input.deliveryId);
+export async function createDeliveryItem(
+  input: {
+    deliveryId: string;
+    parentItemId?: string | null;
+    purchaseItemId?: string | null;
+    description: string;
+    qty?: number | null;
+    costMinor: number;
+    /** Expedition this cost node is owed to. Cost nodes (no purchaseItemId) only. */
+    vendorId?: string | null;
+    sortOrder?: number;
+  },
+  tx?: Tx,
+): Promise<DeliveryItem> {
+  const exec = tx ?? db;
+  const delivery = await loadDelivery(input.deliveryId, exec);
   assertDraft(delivery);
   // Goods leaves always carry a description (the console writes the PO line
   // label). Cost nodes leave it optional — a bare amount + courier is enough;
@@ -247,7 +256,7 @@ export async function createDeliveryItem(input: {
       throw new DeliveryError("INVALID_INPUT", "description is required");
     }
     if (input.vendorId) {
-      const courier = await db.query.vendors.findFirst({
+      const courier = await exec.query.vendors.findFirst({
         where: eq(vendors.id, input.vendorId),
       });
       description = courier?.name ?? "Freight";
@@ -259,7 +268,7 @@ export async function createDeliveryItem(input: {
     throw new DeliveryError("INVALID_INPUT", "costMinor must be a non-negative integer");
   }
   if (input.parentItemId) {
-    const parent = await loadItem(input.parentItemId);
+    const parent = await loadItem(input.parentItemId, exec);
     if (parent.deliveryId !== input.deliveryId) {
       throw new DeliveryError("INVALID_INPUT", "parent belongs to a different delivery");
     }
@@ -275,7 +284,7 @@ export async function createDeliveryItem(input: {
   // A leaf points at a purchase line and needs a positive qty; a grouping
   // node has neither.
   if (input.purchaseItemId) {
-    const pi = await db.query.purchaseItems.findFirst({
+    const pi = await exec.query.purchaseItems.findFirst({
       where: eq(purchaseItems.id, input.purchaseItemId),
     });
     if (!pi) throw new DeliveryError("PURCHASE_ITEM_NOT_FOUND");
@@ -294,8 +303,8 @@ export async function createDeliveryItem(input: {
   }
 
   const id = ulid();
-  await db.transaction(async (tx) => {
-    await tx.insert(purchaseDeliveryItems).values({
+  const runWrite = async (t: Tx) => {
+    await t.insert(purchaseDeliveryItems).values({
       id,
       deliveryId: input.deliveryId,
       parentItemId: input.parentItemId ?? null,
@@ -306,9 +315,14 @@ export async function createDeliveryItem(input: {
       costMinor: input.costMinor,
       sortOrder: input.sortOrder ?? 0,
     });
-    await syncTotal(tx, input.deliveryId);
-  });
-  return loadItem(id);
+    await syncTotal(t, input.deliveryId);
+  };
+  if (tx) {
+    await runWrite(tx);
+  } else {
+    await db.transaction(runWrite);
+  }
+  return loadItem(id, exec);
 }
 
 /** Edit a cost-tree node. Draft deliveries only. */
@@ -545,7 +559,9 @@ export async function transitRateByPurchaseItem(
     const entry = out.get(pid) ?? { ratePerUnit: 0, bankedFreightMinor: 0, maxHopQty: 0 };
     if (qty > 0) {
       entry.ratePerUnit += (r.allocatedFreightMinor ?? 0) / qty;
-      entry.bankedFreightMinor += r.allocatedFreightMinor ?? 0;
+      entry.bankedFreightMinor = roundMoney(
+        entry.bankedFreightMinor + (r.allocatedFreightMinor ?? 0),
+      );
     }
     out.set(pid, entry);
     const byDelivery = hopQty.get(pid) ?? new Map<string, number>();
@@ -567,9 +583,12 @@ export async function transitRateByPurchaseItem(
  * delivery `freightMinor` is the share that will bank to the pool and the
  * landed figures are not meaningful (the console hides them).
  */
-export async function deliveryLeafLandings(deliveryId: string): Promise<LeafLanding[]> {
-  const delivery = await loadDelivery(deliveryId);
-  const items = await db
+export async function deliveryLeafLandings(
+  deliveryId: string,
+  exec: typeof db | Tx = db,
+): Promise<LeafLanding[]> {
+  const delivery = await loadDelivery(deliveryId, exec);
+  const items = await exec
     .select()
     .from(purchaseDeliveryItems)
     .where(eq(purchaseDeliveryItems.deliveryId, deliveryId))
@@ -577,14 +596,14 @@ export async function deliveryLeafLandings(deliveryId: string): Promise<LeafLand
   const leaves = items.filter((i) => i.purchaseItemId != null);
 
   const lines = await loadPurchaseItemsByIds(
-    db,
+    exec,
     [...new Set(leaves.map((l) => l.purchaseItemId as string))],
   );
 
   const freightByLeaf = allocateFreightByValue(items, leaves, lines);
   const pool =
     delivery.kind === "arrival"
-      ? await transitRateByPurchaseItem(db, [...lines.keys()])
+      ? await transitRateByPurchaseItem(exec, [...lines.keys()])
       : new Map<string, TransitSummary>();
   return leaves.map((l) => {
     const qty = l.qty ?? 0;
@@ -641,7 +660,7 @@ function leafQtyByPurchaseItem(leaves: DeliveryItem[]): Map<string, number> {
  * Largest-remainder rounding spreads each node to the cent. Returns the freight
  * minor units to add on top of each leaf's base cost, keyed by leaf id.
  */
-function allocateFreightByValue(
+export function allocateFreightByValue(
   items: DeliveryItem[],
   leaves: DeliveryItem[],
   lines: Map<string, typeof purchaseItems.$inferSelect>,
@@ -773,10 +792,11 @@ async function postDeliveryAccountsPayable(
   lines: Map<string, typeof purchaseItems.$inferSelect>,
   userId: string,
   includeGoods: boolean,
+  note?: string | null,
 ): Promise<void> {
   const owedByVendor = new Map<string, number>();
   const add = (vendorId: string, amount: number) =>
-    owedByVendor.set(vendorId, (owedByVendor.get(vendorId) ?? 0) + amount);
+    owedByVendor.set(vendorId, roundMoney((owedByVendor.get(vendorId) ?? 0) + amount));
 
   if (includeGoods) {
     // Supplier AP: each leaf's base cost, summed by the purchase's vendor.
@@ -817,9 +837,19 @@ async function postDeliveryAccountsPayable(
       amountMinor,
       deliveryId: delivery.id,
       dueDate: addDays(delivery.date, termsByVendor.get(vendorId) ?? 0),
+      note: note ?? null,
       createdByUserId: userId,
     });
   }
+}
+
+export interface CommitDeliveryOptions {
+  /** Allow committing an arrival when the PO has unmapped (variantId = null) lines. */
+  acknowledgeUnmapped?: boolean;
+  /** Allow committing an arrival when a delivered stock line has unitCostMinor <= 0. */
+  acknowledgeZeroCost?: boolean;
+  /** Optional audit reason / note forwarded to stock movements and AP ledger entries. */
+  reason?: string | null;
 }
 
 /**
@@ -838,181 +868,284 @@ async function postDeliveryAccountsPayable(
  * `qty_delivered`, complete any fully-received purchase, raise accounts
  * payable to the supplier(s) and any tagged expedition, and stamp `delivered`.
  */
-export async function commitDelivery(id: string, userId: string): Promise<Delivery> {
-  return db.transaction(async (tx) => {
-    const delivery = await tx.query.purchaseDeliveries.findFirst({
-      where: eq(purchaseDeliveries.id, id),
-    });
-    if (!delivery) throw new DeliveryError("DELIVERY_NOT_FOUND");
-    if (delivery.status !== "draft") {
-      throw new DeliveryError("NOT_DRAFT", "only a draft delivery can be committed");
+export async function commitDelivery(
+  id: string,
+  userId: string,
+  opts?: CommitDeliveryOptions,
+  tx?: Tx,
+): Promise<Delivery> {
+  if (tx) return commitDeliveryTx(tx, id, userId, opts);
+  return db.transaction((innerTx) => commitDeliveryTx(innerTx, id, userId, opts));
+}
+
+async function commitDeliveryTx(
+  tx: Tx,
+  id: string,
+  userId: string,
+  opts?: CommitDeliveryOptions,
+): Promise<Delivery> {
+  const delivery = await tx.query.purchaseDeliveries.findFirst({
+    where: eq(purchaseDeliveries.id, id),
+  });
+  if (!delivery) throw new DeliveryError("DELIVERY_NOT_FOUND");
+  if (delivery.status !== "draft") {
+    throw new DeliveryError("NOT_DRAFT", "only a draft delivery can be committed");
+  }
+
+  const items = await tx
+    .select()
+    .from(purchaseDeliveryItems)
+    .where(eq(purchaseDeliveryItems.deliveryId, id));
+  const leaves = items.filter((i) => i.purchaseItemId != null);
+  if (leaves.length === 0) {
+    throw new DeliveryError("EMPTY_DELIVERY", "delivery has no lines to receive");
+  }
+  for (const leaf of leaves) {
+    if (leaf.qty == null || leaf.qty <= 0) {
+      throw new DeliveryError("INVALID_INPUT", `leaf ${leaf.id} has no positive qty`);
     }
+  }
 
-    const items = await tx
-      .select()
-      .from(purchaseDeliveryItems)
-      .where(eq(purchaseDeliveryItems.deliveryId, id));
-    const leaves = items.filter((i) => i.purchaseItemId != null);
-    if (leaves.length === 0) {
-      throw new DeliveryError("EMPTY_DELIVERY", "delivery has no lines to receive");
-    }
-    for (const leaf of leaves) {
-      if (leaf.qty == null || leaf.qty <= 0) {
-        throw new DeliveryError("INVALID_INPUT", `leaf ${leaf.id} has no positive qty`);
-      }
-    }
+  // Load every referenced purchase line once.
+  const byItem = leafQtyByPurchaseItem(leaves);
+  const lines = await loadPurchaseItemsByIds(tx, [...byItem.keys()]);
+  for (const pid of byItem.keys()) {
+    if (!lines.has(pid)) throw new DeliveryError("PURCHASE_ITEM_NOT_FOUND", pid);
+  }
 
-    // Load every referenced purchase line once.
-    const byItem = leafQtyByPurchaseItem(leaves);
-    const lines = await loadPurchaseItemsByIds(tx, [...byItem.keys()]);
-    for (const pid of byItem.keys()) {
-      if (!lines.has(pid)) throw new DeliveryError("PURCHASE_ITEM_NOT_FOUND", pid);
-    }
+  // Landed cost: spread the delivery's freight / customs nodes over the
+  // stock leaves by line value.
+  const freightByLeaf = allocateFreightByValue(items, leaves, lines);
 
-    // Landed cost: spread the delivery's freight / customs nodes over the
-    // stock leaves by line value.
-    const freightByLeaf = allocateFreightByValue(items, leaves, lines);
-
-    if (delivery.kind === "transit") {
-      // A single note cannot carry more of a line than was ordered. Not
-      // checked against qtyDelivered or other hops: transit precedes delivery
-      // and multi-hop legitimately repeats the same units.
-      for (const [pid, sumQty] of byItem) {
-        const pi = lines.get(pid) as typeof purchaseItems.$inferSelect;
-        if (sumQty > pi.qtyOrdered) {
-          throw new DeliveryError(
-            "OVER_DELIVERY",
-            `line ${pid}: ${sumQty} exceeds ordered ${pi.qtyOrdered}`,
-          );
-        }
-      }
-
-      // Bank each stock leaf's freight share into the transit pool.
-      for (const leaf of leaves) {
-        const pi = lines.get(leaf.purchaseItemId as string);
-        if (!pi?.variantId) continue;
-        await tx
-          .update(purchaseDeliveryItems)
-          .set({ allocatedFreightMinor: freightByLeaf.get(leaf.id) ?? 0 })
-          .where(eq(purchaseDeliveryItems.id, leaf.id));
-      }
-
-      // Freight AP only — the goods are billed once, at arrival.
-      await postDeliveryAccountsPayable(tx, delivery, items, leaves, lines, userId, false);
-
-      await tx
-        .update(purchaseDeliveries)
-        .set({ status: "delivered", deliveredAt: new Date(), deliveredByUserId: userId })
-        .where(eq(purchaseDeliveries.id, id));
-      const row = await tx.query.purchaseDeliveries.findFirst({
-        where: eq(purchaseDeliveries.id, id),
-      });
-      return row as Delivery;
-    }
-
-    // --- Arrival ---
-    if (delivery.targetLocationId == null) {
-      throw new DeliveryError("INVALID_INPUT", "an arrival delivery needs a target location");
-    }
-
-    // 1. Partial-delivery constraint: cannot deliver more than ordered.
+  if (delivery.kind === "transit") {
+    // A single note cannot carry more of a line than was ordered. Not
+    // checked against qtyDelivered or other hops: transit precedes delivery
+    // and multi-hop legitimately repeats the same units.
     for (const [pid, sumQty] of byItem) {
       const pi = lines.get(pid) as typeof purchaseItems.$inferSelect;
-      if (pi.qtyDelivered + sumQty > pi.qtyOrdered) {
+      if (sumQty > pi.qtyOrdered) {
         throw new DeliveryError(
           "OVER_DELIVERY",
-          `line ${pid}: ${pi.qtyDelivered}+${sumQty} exceeds ordered ${pi.qtyOrdered}`,
+          `line ${pid}: ${sumQty} exceeds ordered ${pi.qtyOrdered}`,
         );
       }
     }
 
-    // Transit pickup: the per-unit rate each line accumulated across committed
-    // transit hops (0 for direct-shipped lines absent from the pool).
-    const pool = await transitRateByPurchaseItem(tx, [...byItem.keys()]);
-
-    // 2 & 3. One purchase_receive movement per stock leaf; WAC recomputes
-    // inside recordMovement. Non-stock lines (variantId null) are skipped.
+    // Bank each stock leaf's freight share into the transit pool.
     for (const leaf of leaves) {
       const pi = lines.get(leaf.purchaseItemId as string);
       if (!pi?.variantId) continue;
-
-      // Resolve the variant's product kind: bundles cannot be received at all,
-      // and non_stock items take a cost-only receipt (no stock moves).
-      const v = await tx.query.productVariants.findFirst({ where: eq(productVariants.id, pi.variantId) });
-      const prd = v
-        ? await tx.query.products.findFirst({ where: eq(products.id, v.productId) })
-        : undefined;
-      if (prd?.kind === "bundle") {
-        throw new DeliveryError("BUNDLE_NOT_STOCKED", `variant ${pi.variantId} is a bundle — it cannot be received as stock`);
-      }
-
-      const qty = leaf.qty as number;
-      const rate = pool.get(leaf.purchaseItemId as string)?.ratePerUnit ?? 0;
-      const landed = roundMoney(
-        leaf.costMinor + (freightByLeaf.get(leaf.id) ?? 0) + qty * rate,
-      );
-      const unitCost = roundMoney(landed / qty);
-
-      // non_stock: set the variant cost to this landed per-unit but hold no
-      // stock. cost_override (qtyDelta 0) leaves totalQty at 0 and writes no
-      // stock_locations row, while still recording previous/next cost for audit.
-      if (prd?.kind === "non_stock") {
-        await recordMovement(
-          {
-            variantId: pi.variantId,
-            type: "cost_override",
-            qtyDelta: 0,
-            unitCost,
-            refType: "purchase",
-            refId: delivery.id,
-            createdByUserId: userId,
-          },
-          tx,
-        );
-        continue;
-      }
-
-      await recordMovement(
-        {
-          variantId: pi.variantId,
-          locationId: delivery.targetLocationId,
-          type: "purchase_receive",
-          qtyDelta: qty,
-          unitCost,
-          refType: "purchase",
-          refId: delivery.id,
-          createdByUserId: userId,
-        },
-        tx,
-      );
-    }
-
-    // 4. Advance the denormalized qty_delivered on each line.
-    for (const [pid, sumQty] of byItem) {
       await tx
-        .update(purchaseItems)
-        .set({ qtyDelivered: sql`${purchaseItems.qtyDelivered} + ${sumQty}` })
-        .where(eq(purchaseItems.id, pid));
+        .update(purchaseDeliveryItems)
+        .set({ allocatedFreightMinor: freightByLeaf.get(leaf.id) ?? 0 })
+        .where(eq(purchaseDeliveryItems.id, leaf.id));
     }
 
-    // 5. Complete any purchase whose lines are now all fully delivered.
-    const purchaseIds = new Set([...lines.values()].map((pi) => pi.purchaseId));
-    await refreshPurchaseStatuses(tx, purchaseIds);
+    // Freight AP only — the goods are billed once, at arrival.
+    await postDeliveryAccountsPayable(
+      tx,
+      delivery,
+      items,
+      leaves,
+      lines,
+      userId,
+      false,
+      opts?.reason,
+    );
 
-    // 6. Raise AP: goods to the supplier(s), tagged freight to the expedition.
-    await postDeliveryAccountsPayable(tx, delivery, items, leaves, lines, userId, true);
-
-    // 7. Stamp the delivery delivered.
     await tx
       .update(purchaseDeliveries)
       .set({ status: "delivered", deliveredAt: new Date(), deliveredByUserId: userId })
       .where(eq(purchaseDeliveries.id, id));
-
     const row = await tx.query.purchaseDeliveries.findFirst({
       where: eq(purchaseDeliveries.id, id),
     });
     return row as Delivery;
+  }
+
+  // --- Arrival ---
+  if (delivery.targetLocationId == null) {
+    throw new DeliveryError("INVALID_INPUT", "an arrival delivery needs a target location");
+  }
+
+  // 1. Partial-delivery constraint: cannot deliver more than ordered.
+  for (const [pid, sumQty] of byItem) {
+    const pi = lines.get(pid) as typeof purchaseItems.$inferSelect;
+    if (pi.qtyDelivered + sumQty > pi.qtyOrdered) {
+      throw new DeliveryError(
+        "OVER_DELIVERY",
+        `line ${pid}: ${pi.qtyDelivered}+${sumQty} exceeds ordered ${pi.qtyOrdered}`,
+      );
+    }
+  }
+
+  // Receipt guards (Section B):
+  // - UNMAPPED_LINES: If any PO has unmapped lines (variantId = null) while
+  //   stock lines are present or unmapped lines remain undelivered, require
+  //   `acknowledgeUnmapped: true`.
+  // - ZERO_COST_LINES: If any delivered stock line has unitCostMinor <= 0 (or
+  //   leaf costMinor <= 0), require `acknowledgeZeroCost: true`.
+  const purchaseIds = new Set([...lines.values()].map((pi) => pi.purchaseId));
+  if (delivery.purchaseId) purchaseIds.add(delivery.purchaseId);
+  const allPoLines =
+    purchaseIds.size > 0
+      ? await tx
+          .select()
+          .from(purchaseItems)
+          .where(inArray(purchaseItems.purchaseId, [...purchaseIds]))
+      : [];
+
+  if (!opts?.acknowledgeUnmapped) {
+    const byPo = new Map<string, PurchaseItemRow[]>();
+    for (const row of allPoLines) {
+      const list = byPo.get(row.purchaseId);
+      if (list) list.push(row);
+      else byPo.set(row.purchaseId, [row]);
+    }
+    const offending: PurchaseItemRow[] = [];
+    for (const pLines of byPo.values()) {
+      const stockLines = pLines.filter((i) => i.variantId != null);
+      const nullLines = pLines.filter((i) => i.variantId == null);
+      if (nullLines.length === 0) continue;
+      const undeliveredNulls = nullLines.filter(
+        (i) => i.qtyDelivered + (byItem.get(i.id) ?? 0) < i.qtyOrdered,
+      );
+      if (stockLines.length > 0 || undeliveredNulls.length > 0) {
+        offending.push(...(undeliveredNulls.length > 0 ? undeliveredNulls : nullLines));
+      }
+    }
+    if (offending.length > 0) {
+      const details = offending
+        .map((i) => `${i.id} (${i.description || "unmapped line"})`)
+        .join(", ");
+      throw new PurchaseError(
+        "UNMAPPED_LINES",
+        `cannot receive PO with unmapped lines without acknowledgement: ${details}`,
+      );
+    }
+  }
+
+  if (!opts?.acknowledgeZeroCost) {
+    const zeroLines = new Map<string, PurchaseItemRow>();
+    for (const leaf of leaves) {
+      const pi = lines.get(leaf.purchaseItemId as string);
+      if (!pi?.variantId) continue;
+      if (pi.unitCostMinor <= 0 || leaf.costMinor <= 0) {
+        zeroLines.set(pi.id, pi);
+      }
+    }
+    if (zeroLines.size > 0) {
+      const details = [...zeroLines.values()]
+        .map((i) => `${i.id} (${i.description || "zero-cost line"})`)
+        .join(", ");
+      throw new PurchaseError(
+        "ZERO_COST_LINES",
+        `cannot receive stock lines at zero cost without acknowledgement: ${details}`,
+      );
+    }
+  }
+
+  // Transit pickup: the per-unit rate each line accumulated across committed
+  // transit hops (0 for direct-shipped lines absent from the pool).
+  const pool = await transitRateByPurchaseItem(tx, [...byItem.keys()]);
+
+  // 2 & 3. One purchase_receive movement per stock leaf; WAC recomputes
+  // inside recordMovement. Non-stock lines (variantId null) are skipped.
+  for (const leaf of leaves) {
+    const pi = lines.get(leaf.purchaseItemId as string);
+    if (!pi?.variantId) continue;
+
+    // Resolve the variant's product kind: bundles cannot be received at all,
+    // and non_stock items take a cost-only receipt (no stock moves).
+    const v = await tx.query.productVariants.findFirst({
+      where: eq(productVariants.id, pi.variantId),
+    });
+    const prd = v
+      ? await tx.query.products.findFirst({ where: eq(products.id, v.productId) })
+      : undefined;
+    if (prd?.kind === "bundle") {
+      throw new DeliveryError(
+        "BUNDLE_NOT_STOCKED",
+        `variant ${pi.variantId} is a bundle — it cannot be received as stock`,
+      );
+    }
+
+    const qty = leaf.qty as number;
+    const rate = pool.get(leaf.purchaseItemId as string)?.ratePerUnit ?? 0;
+    const landed = roundMoney(
+      leaf.costMinor + (freightByLeaf.get(leaf.id) ?? 0) + qty * rate,
+    );
+    const unitCost = roundMoney(landed / qty);
+
+    // non_stock: set the variant cost to this landed per-unit but hold no
+    // stock. cost_override (qtyDelta 0) leaves totalQty at 0 and writes no
+    // stock_locations row, while still recording previous/next cost for audit.
+    if (prd?.kind === "non_stock") {
+      await recordMovement(
+        {
+          variantId: pi.variantId,
+          type: "cost_override",
+          qtyDelta: 0,
+          unitCost,
+          refType: "purchase",
+          refId: delivery.id,
+          reason: opts?.reason ?? undefined,
+          createdByUserId: userId,
+        },
+        tx,
+      );
+      continue;
+    }
+
+    await recordMovement(
+      {
+        variantId: pi.variantId,
+        locationId: delivery.targetLocationId,
+        type: "purchase_receive",
+        qtyDelta: qty,
+        unitCost,
+        refType: "purchase",
+        refId: delivery.id,
+        reason: opts?.reason ?? undefined,
+        createdByUserId: userId,
+      },
+      tx,
+    );
+  }
+
+  // 4. Advance the denormalized qty_delivered on each line.
+  for (const [pid, sumQty] of byItem) {
+    await tx
+      .update(purchaseItems)
+      .set({ qtyDelivered: sql`${purchaseItems.qtyDelivered} + ${sumQty}` })
+      .where(eq(purchaseItems.id, pid));
+  }
+
+  // 5. Complete any purchase whose lines are now all fully delivered.
+  await refreshPurchaseStatuses(tx, purchaseIds);
+
+  // 6. Raise AP: goods to the supplier(s), tagged freight to the expedition.
+  await postDeliveryAccountsPayable(
+    tx,
+    delivery,
+    items,
+    leaves,
+    lines,
+    userId,
+    true,
+    opts?.reason,
+  );
+
+  // 7. Stamp the delivery delivered.
+  await tx
+    .update(purchaseDeliveries)
+    .set({ status: "delivered", deliveredAt: new Date(), deliveredByUserId: userId })
+    .where(eq(purchaseDeliveries.id, id));
+
+  const row = await tx.query.purchaseDeliveries.findFirst({
+    where: eq(purchaseDeliveries.id, id),
   });
+  return row as Delivery;
 }
 
 /**
@@ -1029,113 +1162,126 @@ export async function commitDelivery(id: string, userId: string): Promise<Delive
  * completed purchases reopen. The transit pool is NOT restored or decremented —
  * it is rate-based, so a later re-receipt simply picks up the then-current rate.
  */
-export async function cancelDelivery(id: string, userId: string): Promise<Delivery> {
-  return db.transaction(async (tx) => {
-    const delivery = await tx.query.purchaseDeliveries.findFirst({
-      where: eq(purchaseDeliveries.id, id),
-    });
-    if (!delivery) throw new DeliveryError("DELIVERY_NOT_FOUND");
-    if (delivery.status !== "delivered") {
-      throw new DeliveryError("NOT_DELIVERED", "only a delivered delivery can be cancelled");
-    }
+export async function cancelDelivery(
+  id: string,
+  userId: string,
+  tx?: Tx,
+  reason?: string | null,
+): Promise<Delivery> {
+  if (tx) return cancelDeliveryTx(tx, id, userId, reason);
+  return db.transaction((innerTx) => cancelDeliveryTx(innerTx, id, userId, reason));
+}
 
-    if (delivery.kind === "transit") {
-      await reverseDeliveryCharges(tx, id, userId);
-      await tx
-        .update(purchaseDeliveries)
-        .set({ status: "cancelled" })
-        .where(eq(purchaseDeliveries.id, id));
-      const row = await tx.query.purchaseDeliveries.findFirst({
-        where: eq(purchaseDeliveries.id, id),
-      });
-      return row as Delivery;
-    }
+async function cancelDeliveryTx(
+  tx: Tx,
+  id: string,
+  userId: string,
+  reason?: string | null,
+): Promise<Delivery> {
+  const delivery = await tx.query.purchaseDeliveries.findFirst({
+    where: eq(purchaseDeliveries.id, id),
+  });
+  if (!delivery) throw new DeliveryError("DELIVERY_NOT_FOUND");
+  if (delivery.status !== "delivered") {
+    throw new DeliveryError("NOT_DELIVERED", "only a delivered delivery can be cancelled");
+  }
 
-    const items = await tx
-      .select()
-      .from(purchaseDeliveryItems)
-      .where(eq(purchaseDeliveryItems.deliveryId, id));
-    const leaves = items.filter((i) => i.purchaseItemId != null && i.qty != null);
-    const byItem = leafQtyByPurchaseItem(leaves);
-
-    const lines = await loadPurchaseItemsByIds(tx, [...byItem.keys()]);
-
-    // Batch-load the variants behind these lines for their fallback unit cost.
-    const variantIds = [
-      ...new Set(
-        [...lines.values()]
-          .map((pi) => pi.variantId)
-          .filter((v): v is string => v != null),
-      ),
-    ];
-    const variants = new Map<string, typeof productVariants.$inferSelect>();
-    if (variantIds.length > 0) {
-      const rows = await tx
-        .select()
-        .from(productVariants)
-        .where(inArray(productVariants.id, variantIds));
-      for (const v of rows) variants.set(v.id, v);
-    }
-
-    // non_stock variants never received stock — there is nothing to reverse,
-    // and their cost is left as-is (mirroring the "WAC not re-valued on cancel"
-    // rule). Identify them so the reversal loop can skip them.
-    const nonStockVariants = new Set<string>();
-    if (variantIds.length > 0) {
-      const rows = await tx
-        .select({ variantId: productVariants.id })
-        .from(productVariants)
-        .innerJoin(products, eq(products.id, productVariants.productId))
-        .where(and(inArray(productVariants.id, variantIds), eq(products.kind, "non_stock")));
-      for (const r of rows) nonStockVariants.add(r.variantId);
-    }
-
-    // Reverse the stock with non-cost-affecting outbound movements.
-    for (const leaf of leaves) {
-      const pi = lines.get(leaf.purchaseItemId as string);
-      if (!pi?.variantId) continue;
-      if (nonStockVariants.has(pi.variantId)) continue;
-      const variant = variants.get(pi.variantId);
-      await recordMovement(
-        {
-          variantId: pi.variantId,
-          locationId: delivery.targetLocationId,
-          type: "adjustment_out",
-          qtyDelta: -(leaf.qty as number),
-          unitCost: variant?.costMinor ?? 0,
-          refType: "purchase",
-          refId: delivery.id,
-          reason: "delivery cancelled",
-          createdByUserId: userId,
-        },
-        tx,
-      );
-    }
-
-    // Roll back qty_delivered on each line.
-    for (const [pid, sumQty] of byItem) {
-      if (!lines.has(pid)) continue;
-      await tx
-        .update(purchaseItems)
-        .set({ qtyDelivered: sql`${purchaseItems.qtyDelivered} - ${sumQty}` })
-        .where(eq(purchaseItems.id, pid));
-    }
-
-    // Reopen any purchase that is no longer fully delivered.
-    const purchaseIds = new Set([...lines.values()].map((pi) => pi.purchaseId));
-    await refreshPurchaseStatuses(tx, purchaseIds);
-
-    // Reverse the AP this delivery raised (supplier + any expedition).
-    await reverseDeliveryCharges(tx, id, userId);
-
+  if (delivery.kind === "transit") {
+    await reverseDeliveryCharges(tx, id, userId, reason);
     await tx
       .update(purchaseDeliveries)
       .set({ status: "cancelled" })
       .where(eq(purchaseDeliveries.id, id));
-
     const row = await tx.query.purchaseDeliveries.findFirst({
       where: eq(purchaseDeliveries.id, id),
     });
     return row as Delivery;
+  }
+
+  const items = await tx
+    .select()
+    .from(purchaseDeliveryItems)
+    .where(eq(purchaseDeliveryItems.deliveryId, id));
+  const leaves = items.filter((i) => i.purchaseItemId != null && i.qty != null);
+  const byItem = leafQtyByPurchaseItem(leaves);
+
+  const lines = await loadPurchaseItemsByIds(tx, [...byItem.keys()]);
+
+  // Batch-load the variants behind these lines for their fallback unit cost.
+  const variantIds = [
+    ...new Set(
+      [...lines.values()]
+        .map((pi) => pi.variantId)
+        .filter((v): v is string => v != null),
+    ),
+  ];
+  const variants = new Map<string, typeof productVariants.$inferSelect>();
+  if (variantIds.length > 0) {
+    const rows = await tx
+      .select()
+      .from(productVariants)
+      .where(inArray(productVariants.id, variantIds));
+    for (const v of rows) variants.set(v.id, v);
+  }
+
+  // non_stock variants never received stock — there is nothing to reverse,
+  // and their cost is left as-is (mirroring the "WAC not re-valued on cancel"
+  // rule). Identify them so the reversal loop can skip them.
+  const nonStockVariants = new Set<string>();
+  if (variantIds.length > 0) {
+    const rows = await tx
+      .select({ variantId: productVariants.id })
+      .from(productVariants)
+      .innerJoin(products, eq(products.id, productVariants.productId))
+      .where(and(inArray(productVariants.id, variantIds), eq(products.kind, "non_stock")));
+    for (const r of rows) nonStockVariants.add(r.variantId);
+  }
+
+  // Reverse the stock with non-cost-affecting outbound movements.
+  for (const leaf of leaves) {
+    const pi = lines.get(leaf.purchaseItemId as string);
+    if (!pi?.variantId) continue;
+    if (nonStockVariants.has(pi.variantId)) continue;
+    const variant = variants.get(pi.variantId);
+    await recordMovement(
+      {
+        variantId: pi.variantId,
+        locationId: delivery.targetLocationId,
+        type: "adjustment_out",
+        qtyDelta: -(leaf.qty as number),
+        unitCost: variant?.costMinor ?? 0,
+        refType: "purchase",
+        refId: delivery.id,
+        reason: reason ?? "delivery cancelled",
+        createdByUserId: userId,
+      },
+      tx,
+    );
+  }
+
+  // Roll back qty_delivered on each line.
+  for (const [pid, sumQty] of byItem) {
+    if (!lines.has(pid)) continue;
+    await tx
+      .update(purchaseItems)
+      .set({ qtyDelivered: sql`${purchaseItems.qtyDelivered} - ${sumQty}` })
+      .where(eq(purchaseItems.id, pid));
+  }
+
+  // Reopen any purchase that is no longer fully delivered.
+  const purchaseIds = new Set([...lines.values()].map((pi) => pi.purchaseId));
+  await refreshPurchaseStatuses(tx, purchaseIds);
+
+  // Reverse the AP this delivery raised (supplier + any expedition).
+  await reverseDeliveryCharges(tx, id, userId, reason);
+
+  await tx
+    .update(purchaseDeliveries)
+    .set({ status: "cancelled" })
+    .where(eq(purchaseDeliveries.id, id));
+
+  const row = await tx.query.purchaseDeliveries.findFirst({
+    where: eq(purchaseDeliveries.id, id),
   });
+  return row as Delivery;
 }

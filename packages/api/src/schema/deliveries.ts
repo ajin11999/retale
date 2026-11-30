@@ -8,6 +8,7 @@ import { requirePermission } from "../lib/authz.ts";
 import type { GraphQLContext } from "../lib/context.ts";
 import * as deliveries from "../services/delivery-service.ts";
 import * as locations from "../services/location-service.ts";
+import { PurchaseError } from "../services/purchase-service.ts";
 import * as vendorService from "../services/vendor-service.ts";
 
 export const typeDefs = /* GraphQL */ `
@@ -125,15 +126,19 @@ export const typeDefs = /* GraphQL */ `
     deleteDeliveryItem(id: ID!): Boolean!
 
     "Commit a draft delivery. Arrival: receives stock, recomputes WAC, advances the PO. Transit: banks freight, raises courier AP only."
-    commitDelivery(id: ID!): PurchaseDelivery!
+    commitDelivery(
+      id: ID!
+      acknowledgeUnmapped: Boolean
+      acknowledgeZeroCost: Boolean
+    ): PurchaseDelivery!
     "Reverse a delivered delivery (root only). Arrival: stock returns, WAC not re-valued. Transit: courier AP reversed, pool contribution dropped."
     cancelDelivery(id: ID!): PurchaseDelivery!
   }
 `;
 
-/** Map a DeliveryError to a GraphQLError; rethrow anything unexpected. */
+/** Map a DeliveryError / PurchaseError to a GraphQLError; rethrow anything unexpected. */
 function asGraphQLError(e: unknown): never {
-  if (e instanceof deliveries.DeliveryError) {
+  if (e instanceof deliveries.DeliveryError || e instanceof PurchaseError) {
     throw new GraphQLError(e.message, { extensions: { code: e.code } });
   }
   throw e;
@@ -282,10 +287,21 @@ export const resolvers = {
       }
     },
 
-    commitDelivery: async (_: unknown, args: { id: string }, ctx: GraphQLContext) => {
+    commitDelivery: async (
+      _: unknown,
+      args: {
+        id: string;
+        acknowledgeUnmapped?: boolean | null;
+        acknowledgeZeroCost?: boolean | null;
+      },
+      ctx: GraphQLContext,
+    ) => {
       const viewer = await requirePermission(ctx, "delivery.commit");
       try {
-        return await deliveries.commitDelivery(args.id, viewer.userId);
+        return await deliveries.commitDelivery(args.id, viewer.userId, {
+          acknowledgeUnmapped: args.acknowledgeUnmapped ?? false,
+          acknowledgeZeroCost: args.acknowledgeZeroCost ?? false,
+        });
       } catch (e) {
         asGraphQLError(e);
       }

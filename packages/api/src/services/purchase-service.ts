@@ -5,7 +5,8 @@
 
 import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { ulid } from "ulid";
-import { productVariants } from "../db/schema/products.ts";
+import { purchaseDeliveries, purchaseDeliveryItems } from "../db/schema/deliveries.ts";
+import { products, productVariants } from "../db/schema/products.ts";
 import {
   type PURCHASE_SEND_CHANNELS,
   purchaseItems,
@@ -14,11 +15,22 @@ import {
   purchases,
 } from "../db/schema/purchases.ts";
 import { purchaseRequisitionItems, purchaseRequisitions } from "../db/schema/requisitions.ts";
+import { stockMovements } from "../db/schema/stock.ts";
 import { vendorVariantCodes } from "../db/schema/vendor-variant-codes.ts";
 import { vendors } from "../db/schema/vendors.ts";
 import { db } from "../lib/db.ts";
-import { isMoney } from "../lib/money.ts";
-import { postPurchasePrepayment } from "./vendor-service.ts";
+import { allocateProportional, isMoney, roundMoney } from "../lib/money.ts";
+import {
+  allocateFreightByValue,
+  cancelDelivery,
+  commitDelivery,
+  createDelivery,
+  createDeliveryItem,
+  deliveryLeafLandings,
+  transitRateByPurchaseItem,
+} from "./delivery-service.ts";
+import { recordMovement } from "./stock-service.ts";
+import { matchVendorIdentity, postPurchasePrepayment } from "./vendor-service.ts";
 
 export type PurchaseErrorCode =
   | "PURCHASE_NOT_FOUND"
@@ -31,7 +43,10 @@ export type PurchaseErrorCode =
   | "INVALID_INPUT"
   | "NOT_OPEN"
   | "ALREADY_PAID"
-  | "ITEM_LOCKED";
+  | "ITEM_LOCKED"
+  | "TOTAL_MISMATCH"
+  | "UNMAPPED_LINES"
+  | "ZERO_COST_LINES";
 
 export class PurchaseError extends Error {
   constructor(
@@ -54,8 +69,8 @@ type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 // --- Loads ---
 
-async function loadPurchase(id: string): Promise<Purchase> {
-  const row = await db.query.purchases.findFirst({ where: eq(purchases.id, id) });
+async function loadPurchase(id: string, executor: typeof db | Tx = db): Promise<Purchase> {
+  const row = await executor.query.purchases.findFirst({ where: eq(purchases.id, id) });
   if (!row) throw new PurchaseError("PURCHASE_NOT_FOUND");
   return row;
 }
@@ -131,16 +146,17 @@ export async function createPurchase(input: {
   snapshotVendorName?: string | null;
   date: string;
   sourceDocument?: string | null;
+  rfqId?: string | null;
   memo?: string | null;
   /** Optional "send by" deadline; drives the send_due alert. */
   sendDueDate?: string | null;
   createdByUserId: string;
-}): Promise<Purchase> {
+}, executor: typeof db | Tx = db): Promise<Purchase> {
   if (!input.date?.trim()) throw new PurchaseError("INVALID_INPUT", "date is required");
 
   let snapshotVendorName: string;
   if (input.vendorId) {
-    const vendor = await db.query.vendors.findFirst({
+    const vendor = await executor.query.vendors.findFirst({
       where: eq(vendors.id, input.vendorId),
     });
     if (!vendor) throw new PurchaseError("VENDOR_NOT_FOUND");
@@ -156,17 +172,18 @@ export async function createPurchase(input: {
   }
 
   const id = ulid();
-  await db.insert(purchases).values({
+  await executor.insert(purchases).values({
     id,
     vendorId: input.vendorId ?? null,
     snapshotVendorName,
     date: input.date,
     sourceDocument: input.sourceDocument ?? null,
+    rfqId: input.rfqId ?? null,
     memo: input.memo ?? null,
     sendDueDate: input.sendDueDate?.trim() || null,
     createdByUserId: input.createdByUserId,
   });
-  return loadPurchase(id);
+  return loadPurchase(id, executor);
 }
 
 /**
@@ -697,8 +714,8 @@ function assertLineTarget(variantId: string | null, description: string | null):
   }
 }
 
-async function assertVariantExists(variantId: string): Promise<void> {
-  const v = await db.query.productVariants.findFirst({
+async function assertVariantExists(variantId: string, executor: typeof db | Tx = db): Promise<void> {
+  const v = await executor.query.productVariants.findFirst({
     where: eq(productVariants.id, variantId),
   });
   if (!v) throw new PurchaseError("VARIANT_NOT_FOUND");
@@ -784,8 +801,9 @@ export async function createItems(input: {
     taxPct?: number | null;
     unitCostMinor: number;
   }>;
-}): Promise<Item[]> {
-  const purchase = await loadPurchase(input.purchaseId);
+}, transaction?: Tx): Promise<Item[]> {
+  const executor = transaction ?? db;
+  const purchase = await loadPurchase(input.purchaseId, executor);
   assertEditable(purchase);
   if (input.lines.length === 0) {
     throw new PurchaseError("INVALID_INPUT", "no lines to add");
@@ -809,7 +827,7 @@ export async function createItems(input: {
     const variantId = line.variantId ?? null;
     const description = line.description?.trim() || null;
     assertLineTarget(variantId, description);
-    if (variantId) await assertVariantExists(variantId);
+    if (variantId) await assertVariantExists(variantId, executor);
     if (line.sectionId) await assertSectionInPurchase(line.sectionId, input.purchaseId);
     if (!Number.isInteger(line.qtyOrdered) || line.qtyOrdered <= 0) {
       throw new PurchaseError("INVALID_INPUT", "qtyOrdered must be a positive integer");
@@ -832,7 +850,7 @@ export async function createItems(input: {
     });
   }
 
-  const ids = await db.transaction(async (tx) => {
+  const append = async (tx: Tx) => {
     const [{ maxSort } = { maxSort: null }] = await tx
       .select({ maxSort: sql<number | null>`max(${purchaseItems.sortOrder})` })
       .from(purchaseItems)
@@ -847,9 +865,10 @@ export async function createItems(input: {
     }
     await bumpRevision(tx, input.purchaseId);
     return rows.map((r) => r.id);
-  });
+  };
+  const ids = transaction ? await append(transaction) : await db.transaction(append);
 
-  return db.query.purchaseItems.findMany({
+  return executor.query.purchaseItems.findMany({
     where: inArray(purchaseItems.id, ids),
     orderBy: asc(purchaseItems.sortOrder),
   });
@@ -1029,7 +1048,7 @@ export async function invoiceTotalMinor(purchaseId: string): Promise<number> {
     })
     .from(purchaseItems)
     .where(eq(purchaseItems.purchaseId, purchaseId));
-  return Number(rows[0]?.total ?? 0);
+  return roundMoney(Number(rows[0]?.total ?? 0));
 }
 
 /**
@@ -1290,3 +1309,1512 @@ export async function updateItemsCosts(
     where: inArray(purchaseItems.id, ids),
   });
 }
+
+// --- A. Reprice purchase (unreceived or already-received PO) ---
+
+export interface PurchaseRepriceLineInput {
+  itemId: string;
+  qty?: number | null;
+  unitCostMinor: number;
+  taxPct?: number | null;
+}
+
+export interface PurchaseRepriceCostInput {
+  description: string;
+  costMinor: number;
+  vendorId?: string | null;
+  parentIndex?: number | null;
+}
+
+export interface PurchaseRepriceLineDiff {
+  itemId: string;
+  description: string | null;
+  variantId: string | null;
+  oldQty: number;
+  newQty: number;
+  oldUnitCostMinor: number;
+  newUnitCostMinor: number;
+  unitCostDeltaMinor: number;
+  oldLineTotalMinor: number;
+  newLineTotalMinor: number;
+  lineTotalDeltaMinor: number;
+  oldLandedUnitCostMinor: number;
+  newLandedUnitCostMinor: number;
+  landedUnitCostDeltaMinor: number;
+  oldLandedCostMinor: number;
+  newLandedCostMinor: number;
+  landedCostDeltaMinor: number;
+}
+
+export interface PurchaseRepriceResult {
+  purchase: Purchase;
+  reason: string;
+  oldTotalMinor: number;
+  newTotalMinor: number;
+  totalDeltaMinor: number;
+  oldFreightMinor: number;
+  newFreightMinor: number;
+  freightDeltaMinor: number;
+  lines: PurchaseRepriceLineDiff[];
+  lineDiffs: PurchaseRepriceLineDiff[];
+  deliveryId: string | null;
+  supersededDeliveryIds: string[];
+}
+
+/**
+ * Correct a purchase order's line prices/quantities and optional freight cost
+ * nodes in a single transaction, whether the PO is still open or has already
+ * been received.
+ *
+ * - Validates not cancelled, every `itemId` belongs to the PO, `qty` defaults
+ *   to `qtyOrdered`, `unitCostMinor > 0`, and `Σ(qty × unitCostMinor) === expectedTotalMinor`
+ *   after 2-dp rounding (throwing `TOTAL_MISMATCH` with the exact diff on mismatch).
+ * - If unreceived (no committed deliveries): updates PO line costs and any
+ *   draft delivery freight cost nodes, bumps `revision`, and returns the diff.
+ * - If already received: reverses the live arrival + transit delivery tree via
+ *   `cancelDelivery` (stock back, pre-receipt WAC restored, AP reversed), updates
+ *   PO line costs, recreates transit + arrival deliveries with the same dates and
+ *   cost-node structure (or replacement `costNodes`), re-allocates freight by
+ *   line value (`allocateProportional`), and commits them.
+ */
+export async function repricePurchase(input: {
+  purchaseId: string;
+  lines: PurchaseRepriceLineInput[];
+  costNodes?: PurchaseRepriceCostInput[] | null;
+  reason: string;
+  expectedTotalMinor?: number | null;
+  userId?: string;
+}): Promise<PurchaseRepriceResult> {
+  const reasonText = input.reason?.trim();
+  if (!reasonText) {
+    throw new PurchaseError("INVALID_INPUT", "reason is required");
+  }
+  if (!input.lines || input.lines.length === 0) {
+    throw new PurchaseError("INVALID_INPUT", "lines cannot be empty");
+  }
+
+  return db.transaction(async (tx) => {
+    const purchase = await tx.query.purchases.findFirst({
+      where: eq(purchases.id, input.purchaseId),
+    });
+    if (!purchase) throw new PurchaseError("PURCHASE_NOT_FOUND");
+    assertEditable(purchase);
+
+    const actorUserId = input.userId ?? purchase.createdByUserId ?? "";
+
+    const poItems = await tx
+      .select()
+      .from(purchaseItems)
+      .where(eq(purchaseItems.purchaseId, purchase.id))
+      .orderBy(asc(purchaseItems.sortOrder));
+    const poItemById = new Map(poItems.map((it) => [it.id, it]));
+
+    const seenItems = new Set<string>();
+    const updatesByItemId = new Map<
+      string,
+      { qty: number; unitCostMinor: number; taxPct: number | null }
+    >();
+
+    for (const line of input.lines) {
+      if (seenItems.has(line.itemId)) {
+        throw new PurchaseError("INVALID_INPUT", `duplicate itemId ${line.itemId}`);
+      }
+      seenItems.add(line.itemId);
+
+      const existing = poItemById.get(line.itemId);
+      if (!existing) {
+        throw new PurchaseError(
+          "ITEM_NOT_FOUND",
+          `item ${line.itemId} does not belong to purchase ${purchase.id}`,
+        );
+      }
+
+      const qty = line.qty ?? existing.qtyOrdered;
+      if (!Number.isInteger(qty) || qty <= 0) {
+        throw new PurchaseError(
+          "INVALID_INPUT",
+          `qty for item ${line.itemId} must be a positive integer`,
+        );
+      }
+      if (!isMoney(line.unitCostMinor)) {
+        throw new PurchaseError(
+          "INVALID_INPUT",
+          `unitCostMinor for item ${line.itemId} must be a valid money amount`,
+        );
+      }
+      if (line.unitCostMinor <= 0) {
+        throw new PurchaseError(
+          "ZERO_COST_LINES",
+          `unitCostMinor for item ${line.itemId} must be > 0`,
+        );
+      }
+
+      updatesByItemId.set(line.itemId, {
+        qty,
+        unitCostMinor: roundMoney(line.unitCostMinor),
+        taxPct: line.taxPct !== undefined ? line.taxPct : existing.taxPct,
+      });
+    }
+
+    if (input.costNodes) {
+      for (let i = 0; i < input.costNodes.length; i++) {
+        const cn = input.costNodes[i]!;
+        if (!isMoney(cn.costMinor) || cn.costMinor < 0) {
+          throw new PurchaseError(
+            "INVALID_INPUT",
+            `costNode[${i}] costMinor must be a non-negative money amount`,
+          );
+        }
+        if (cn.parentIndex != null) {
+          if (
+            !Number.isInteger(cn.parentIndex) ||
+            cn.parentIndex < 0 ||
+            cn.parentIndex >= input.costNodes.length ||
+            cn.parentIndex === i
+          ) {
+            throw new PurchaseError(
+              "INVALID_INPUT",
+              `costNode[${i}] has invalid parentIndex ${cn.parentIndex}`,
+            );
+          }
+        }
+      }
+    }
+
+    const oldTotalMinor = roundMoney(
+      poItems.reduce((sum, it) => sum + roundMoney(it.qtyOrdered * it.unitCostMinor), 0),
+    );
+    const newTotalMinor = roundMoney(
+      poItems.reduce((sum, it) => {
+        const upd = updatesByItemId.get(it.id);
+        const q = upd ? upd.qty : it.qtyOrdered;
+        const c = upd ? upd.unitCostMinor : it.unitCostMinor;
+        return sum + roundMoney(q * c);
+      }, 0),
+    );
+
+    if (input.expectedTotalMinor != null) {
+      if (!isMoney(input.expectedTotalMinor)) {
+        throw new PurchaseError(
+          "INVALID_INPUT",
+          "expectedTotalMinor must be a valid money amount",
+        );
+      }
+      const expected = roundMoney(input.expectedTotalMinor);
+      if (newTotalMinor !== expected) {
+        const diff = roundMoney(newTotalMinor - expected);
+        const signed = diff > 0 ? `+${diff}` : `${diff}`;
+        throw new PurchaseError(
+          "TOTAL_MISMATCH",
+          `recomputed total ${newTotalMinor} does not match expectedTotalMinor ${expected} (diff: ${signed})`,
+        );
+      }
+    }
+
+    // Discover all deliveries linked to this PO (by header purchaseId or via leaves).
+    const poItemIds = poItems.map((it) => it.id);
+    const deliveryIds = new Set<string>();
+    const directDeliveries = await tx
+      .select({ id: purchaseDeliveries.id })
+      .from(purchaseDeliveries)
+      .where(eq(purchaseDeliveries.purchaseId, purchase.id));
+    for (const d of directDeliveries) deliveryIds.add(d.id);
+
+    if (poItemIds.length > 0) {
+      const leafDeliveries = await tx
+        .select({ deliveryId: purchaseDeliveryItems.deliveryId })
+        .from(purchaseDeliveryItems)
+        .where(inArray(purchaseDeliveryItems.purchaseItemId, poItemIds));
+      for (const l of leafDeliveries) deliveryIds.add(l.deliveryId);
+    }
+
+    const allDeliveries =
+      deliveryIds.size > 0
+        ? await tx
+            .select()
+            .from(purchaseDeliveries)
+            .where(inArray(purchaseDeliveries.id, [...deliveryIds]))
+            .orderBy(asc(purchaseDeliveries.createdAt), asc(purchaseDeliveries.id))
+        : [];
+
+    const liveDeliveries = allDeliveries.filter((d) => d.status === "delivered");
+    const liveTransits = liveDeliveries.filter((d) => d.kind === "transit");
+    const liveArrivals = liveDeliveries.filter((d) => d.kind === "arrival");
+    const draftDeliveries = allDeliveries.filter((d) => d.status === "draft");
+
+    // Capture old per-item landed costs and old total freight before modifying anything.
+    const oldLandedCostByItem = new Map<string, number>();
+    const oldLandedQtyByItem = new Map<string, number>();
+    let oldFreightMinor = 0;
+
+    const referenceDeliveries =
+      liveArrivals.length > 0 ? liveArrivals : draftDeliveries;
+    for (const del of referenceDeliveries) {
+      const delItems = await tx
+        .select()
+        .from(purchaseDeliveryItems)
+        .where(eq(purchaseDeliveryItems.deliveryId, del.id))
+        .orderBy(asc(purchaseDeliveryItems.sortOrder));
+      const leafIdToPurchaseItem = new Map<string, string>();
+      for (const di of delItems) {
+        if (di.purchaseItemId) leafIdToPurchaseItem.set(di.id, di.purchaseItemId);
+        else oldFreightMinor = roundMoney(oldFreightMinor + di.costMinor);
+      }
+      const landings = await deliveryLeafLandings(del.id, tx);
+      for (const l of landings) {
+        const pid = leafIdToPurchaseItem.get(l.itemId);
+        if (!pid) continue;
+        oldLandedCostByItem.set(
+          pid,
+          roundMoney((oldLandedCostByItem.get(pid) ?? 0) + l.landedCostMinor),
+        );
+        oldLandedQtyByItem.set(pid, (oldLandedQtyByItem.get(pid) ?? 0) + l.qty);
+        oldFreightMinor = roundMoney(oldFreightMinor + l.transitFreightMinor);
+      }
+    }
+
+    for (const it of poItems) {
+      if (!oldLandedCostByItem.has(it.id)) {
+        oldLandedCostByItem.set(it.id, roundMoney(it.qtyOrdered * it.unitCostMinor));
+        oldLandedQtyByItem.set(it.id, it.qtyOrdered);
+      }
+    }
+
+    const supersededDeliveryIds: string[] = [];
+    let finalDeliveryId: string | null = null;
+    const newLandedCostByItem = new Map<string, number>();
+    const newLandedQtyByItem = new Map<string, number>();
+    let newFreightMinor = 0;
+
+    // Helper: create cost nodes from `PurchaseRepriceCostInput[]` inside `deliveryId`
+    // and return the created node IDs by index.
+    const insertCostNodesInput = async (
+      deliveryId: string,
+      nodes: PurchaseRepriceCostInput[],
+    ): Promise<string[]> => {
+      const createdIds: string[] = new Array(nodes.length);
+      const remaining = new Set(nodes.map((_, idx) => idx));
+      while (remaining.size > 0) {
+        let progressed = false;
+        for (const idx of [...remaining]) {
+          const cn = nodes[idx]!;
+          if (cn.parentIndex != null && !createdIds[cn.parentIndex]) continue;
+          const parentItemId =
+            cn.parentIndex != null ? (createdIds[cn.parentIndex] ?? null) : null;
+          const item = await createDeliveryItem(
+            {
+              deliveryId,
+              parentItemId,
+              vendorId: cn.vendorId ?? null,
+              description: cn.description || "Freight",
+              costMinor: roundMoney(cn.costMinor),
+              sortOrder: idx,
+            },
+            tx,
+          );
+          createdIds[idx] = item.id;
+          remaining.delete(idx);
+          progressed = true;
+        }
+        if (!progressed) {
+          throw new PurchaseError(
+            "INVALID_INPUT",
+            "cycle detected in costNodes parentIndex",
+          );
+        }
+      }
+      return createdIds;
+    };
+
+    if (liveDeliveries.length === 0) {
+      // --- Unreceived PO ---
+      for (const it of poItems) {
+        const upd = updatesByItemId.get(it.id);
+        if (!upd) continue;
+        await tx
+          .update(purchaseItems)
+          .set({
+            qtyOrdered: upd.qty,
+            baseCostMinor: upd.unitCostMinor,
+            unitCostMinor: upd.unitCostMinor,
+            taxPct: upd.taxPct,
+          })
+          .where(eq(purchaseItems.id, it.id));
+        if (upd.qty !== it.qtyOrdered && it.requisitionItemId) {
+          await syncRequisitionItemQty(tx, it.requisitionItemId, upd.qty - it.qtyOrdered);
+        }
+      }
+
+      // Update any existing draft delivery's leaves and cost nodes.
+      if (draftDeliveries.length > 0) {
+        const draft = draftDeliveries[0]!;
+        finalDeliveryId = draft.id;
+        const draftItems = await tx
+          .select()
+          .from(purchaseDeliveryItems)
+          .where(eq(purchaseDeliveryItems.deliveryId, draft.id))
+          .orderBy(asc(purchaseDeliveryItems.sortOrder));
+
+        for (const di of draftItems) {
+          if (!di.purchaseItemId) continue;
+          const upd = updatesByItemId.get(di.purchaseItemId);
+          const orig = poItemById.get(di.purchaseItemId);
+          const unitCost = upd?.unitCostMinor ?? orig?.unitCostMinor ?? 0;
+          const nextLeafQty =
+            upd && di.qty === orig?.qtyOrdered ? upd.qty : (di.qty ?? upd?.qty ?? 1);
+          await tx
+            .update(purchaseDeliveryItems)
+            .set({
+              qty: nextLeafQty,
+              costMinor: roundMoney(nextLeafQty * unitCost),
+            })
+            .where(eq(purchaseDeliveryItems.id, di.id));
+        }
+
+        if (input.costNodes) {
+          // Detach leaves from old cost nodes, remove old cost nodes, and insert new ones.
+          await tx
+            .update(purchaseDeliveryItems)
+            .set({ parentItemId: null })
+            .where(
+              and(
+                eq(purchaseDeliveryItems.deliveryId, draft.id),
+                isNotNull(purchaseDeliveryItems.purchaseItemId),
+              ),
+            );
+          await tx
+            .delete(purchaseDeliveryItems)
+            .where(
+              and(
+                eq(purchaseDeliveryItems.deliveryId, draft.id),
+                isNull(purchaseDeliveryItems.purchaseItemId),
+              ),
+            );
+          const createdIds = await insertCostNodesInput(draft.id, input.costNodes);
+          const hasHierarchy = input.costNodes.some((cn) => cn.parentIndex != null);
+          if (hasHierarchy && createdIds[0]) {
+            await tx
+              .update(purchaseDeliveryItems)
+              .set({ parentItemId: createdIds[0] })
+              .where(
+                and(
+                  eq(purchaseDeliveryItems.deliveryId, draft.id),
+                  isNotNull(purchaseDeliveryItems.purchaseItemId),
+                ),
+              );
+          }
+          const nextCostSum = roundMoney(
+            input.costNodes.reduce((s, cn) => s + roundMoney(cn.costMinor), 0),
+          );
+          await tx
+            .update(purchaseDeliveries)
+            .set({ totalCostMinor: nextCostSum })
+            .where(eq(purchaseDeliveries.id, draft.id));
+        }
+
+        const landings = await deliveryLeafLandings(draft.id, tx);
+        const refreshedDraftItems = await tx
+          .select()
+          .from(purchaseDeliveryItems)
+          .where(eq(purchaseDeliveryItems.deliveryId, draft.id));
+        const leafMap = new Map<string, string>();
+        for (const di of refreshedDraftItems) {
+          if (di.purchaseItemId) leafMap.set(di.id, di.purchaseItemId);
+          else newFreightMinor = roundMoney(newFreightMinor + di.costMinor);
+        }
+        for (const l of landings) {
+          const pid = leafMap.get(l.itemId);
+          if (!pid) continue;
+          newLandedCostByItem.set(
+            pid,
+            roundMoney((newLandedCostByItem.get(pid) ?? 0) + l.landedCostMinor),
+          );
+          newLandedQtyByItem.set(pid, (newLandedQtyByItem.get(pid) ?? 0) + l.qty);
+          newFreightMinor = roundMoney(newFreightMinor + l.transitFreightMinor);
+        }
+      } else {
+        // No draft delivery yet: compute freight allocation directly via allocateProportional
+        // if costNodes were provided, and persist a draft delivery if costNodes are non-empty.
+        const updatedPoItems = await tx
+          .select()
+          .from(purchaseItems)
+          .where(eq(purchaseItems.purchaseId, purchase.id))
+          .orderBy(asc(purchaseItems.sortOrder));
+        const totalCostNodes = roundMoney(
+          (input.costNodes ?? []).reduce((s, cn) => s + roundMoney(cn.costMinor), 0),
+        );
+        newFreightMinor = totalCostNodes;
+
+        if (input.costNodes && input.costNodes.length > 0) {
+          const draftId = ulid();
+          await tx.insert(purchaseDeliveries).values({
+            id: draftId,
+            kind: "arrival",
+            date: purchase.date,
+            purchaseId: purchase.id,
+            totalCostMinor: totalCostNodes,
+            createdByUserId: actorUserId,
+          });
+          const createdIds = await insertCostNodesInput(draftId, input.costNodes);
+          const hasHierarchy = input.costNodes.some((cn) => cn.parentIndex != null);
+          const leafParentId = hasHierarchy ? (createdIds[0] ?? null) : null;
+          for (let i = 0; i < updatedPoItems.length; i++) {
+            const pi = updatedPoItems[i]!;
+            await createDeliveryItem(
+              {
+                deliveryId: draftId,
+                parentItemId: leafParentId,
+                purchaseItemId: pi.id,
+                description: pi.description || "PO Line",
+                qty: pi.qtyOrdered,
+                costMinor: roundMoney(pi.qtyOrdered * pi.unitCostMinor),
+                sortOrder: input.costNodes.length + i,
+              },
+              tx,
+            );
+          }
+          finalDeliveryId = draftId;
+        }
+
+        const stockItems = updatedPoItems.filter((i) => i.variantId != null);
+        const weights = stockItems.map((i) => roundMoney(i.qtyOrdered * i.unitCostMinor));
+        const shares =
+          totalCostNodes > 0 && stockItems.length > 0
+            ? allocateProportional(totalCostNodes, weights)
+            : stockItems.map(() => 0);
+        const shareByItem = new Map<string, number>();
+        stockItems.forEach((it, idx) => shareByItem.set(it.id, shares[idx] ?? 0));
+
+        for (const it of updatedPoItems) {
+          const base = roundMoney(it.qtyOrdered * it.unitCostMinor);
+          const freight = shareByItem.get(it.id) ?? 0;
+          newLandedCostByItem.set(it.id, roundMoney(base + freight));
+          newLandedQtyByItem.set(it.id, it.qtyOrdered);
+        }
+      }
+    } else {
+      // --- Already-received PO ---
+      // 1. Snapshot live transit + arrival deliveries and their items before cancelling.
+      type DeliverySnapshot = {
+        delivery: typeof purchaseDeliveries.$inferSelect;
+        items: Array<typeof purchaseDeliveryItems.$inferSelect>;
+      };
+      const transitSnapshots: DeliverySnapshot[] = [];
+      for (const tr of liveTransits) {
+        const items = await tx
+          .select()
+          .from(purchaseDeliveryItems)
+          .where(eq(purchaseDeliveryItems.deliveryId, tr.id))
+          .orderBy(asc(purchaseDeliveryItems.sortOrder), asc(purchaseDeliveryItems.id));
+        transitSnapshots.push({ delivery: tr, items });
+      }
+      const arrivalSnapshots: DeliverySnapshot[] = [];
+      for (const arr of liveArrivals) {
+        const items = await tx
+          .select()
+          .from(purchaseDeliveryItems)
+          .where(eq(purchaseDeliveryItems.deliveryId, arr.id))
+          .orderBy(asc(purchaseDeliveryItems.sortOrder), asc(purchaseDeliveryItems.id));
+        arrivalSnapshots.push({ delivery: arr, items });
+      }
+
+      // Capture purchase_receive movements from the live arrivals so we can
+      // unwind their WAC contribution if pre-existing stock remains after cancel.
+      const liveArrivalIds = liveArrivals.map((a) => a.id);
+      const oldReceiveMovements =
+        liveArrivalIds.length > 0
+          ? await tx
+              .select()
+              .from(stockMovements)
+              .where(
+                and(
+                  eq(stockMovements.refType, "purchase"),
+                  inArray(stockMovements.refId, liveArrivalIds),
+                  eq(stockMovements.type, "purchase_receive"),
+                ),
+              )
+          : [];
+      const oldRecvByVariant = new Map<string, { qty: number; totalCost: number }>();
+      for (const mv of oldReceiveMovements) {
+        const cur = oldRecvByVariant.get(mv.variantId) ?? { qty: 0, totalCost: 0 };
+        cur.qty += mv.qtyDelta;
+        cur.totalCost = roundMoney(
+          cur.totalCost + roundMoney(mv.qtyDelta * (mv.unitCost ?? 0)),
+        );
+        oldRecvByVariant.set(mv.variantId, cur);
+      }
+
+      const auditNote = `Reprice PO ${purchase.id}: ${reasonText}`;
+
+      // 2. Cancel live arrivals and live transit hops using cancelDelivery.
+      for (const arr of liveArrivals) {
+        await cancelDelivery(arr.id, actorUserId, tx, auditNote);
+        supersededDeliveryIds.push(arr.id);
+      }
+      for (const tr of liveTransits) {
+        await cancelDelivery(tr.id, actorUserId, tx, auditNote);
+        supersededDeliveryIds.push(tr.id);
+      }
+
+      // 3. Re-value WAC back to pre-receipt cost for any variant that had
+      //    pre-existing stock (totalQty > 0 after cancel) so the re-receipt blends
+      //    against the true pre-receipt cost rather than double-counting old receipt cost.
+      for (const [variantId, oldRecv] of oldRecvByVariant) {
+        const v = await tx.query.productVariants.findFirst({
+          where: eq(productVariants.id, variantId),
+        });
+        if (!v || v.totalQty <= 0) continue;
+        const preCancelQty = v.totalQty + oldRecv.qty;
+        const preReceiptPool = preCancelQty * v.costMinor - oldRecv.totalCost;
+        const preReceiptUnitCost = Math.max(0, roundMoney(preReceiptPool / v.totalQty));
+        if (preReceiptUnitCost !== v.costMinor) {
+          await recordMovement(
+            {
+              variantId,
+              type: "cost_override",
+              qtyDelta: 0,
+              unitCost: preReceiptUnitCost,
+              refType: "purchase",
+              refId: purchase.id,
+              reason: auditNote,
+              createdByUserId: actorUserId,
+            },
+            tx,
+          );
+        }
+      }
+
+      // 4. Update PO lines (costs + quantities).
+      for (const it of poItems) {
+        const upd = updatesByItemId.get(it.id);
+        if (!upd) continue;
+        await tx
+          .update(purchaseItems)
+          .set({
+            qtyOrdered: upd.qty,
+            baseCostMinor: upd.unitCostMinor,
+            unitCostMinor: upd.unitCostMinor,
+            taxPct: upd.taxPct,
+          })
+          .where(eq(purchaseItems.id, it.id));
+        if (upd.qty !== it.qtyOrdered && it.requisitionItemId) {
+          await syncRequisitionItemQty(tx, it.requisitionItemId, upd.qty - it.qtyOrdered);
+        }
+      }
+
+      const refreshedItems = await tx
+        .select()
+        .from(purchaseItems)
+        .where(eq(purchaseItems.purchaseId, purchase.id))
+        .orderBy(asc(purchaseItems.sortOrder));
+      const refreshedById = new Map(refreshedItems.map((it) => [it.id, it]));
+
+      // Helper to clone a delivery's item tree (cost nodes + leaves) into `newDeliveryId`,
+      // updating leaf costs (and leaf qty when the PO line's qtyOrdered changed).
+      const recreateDeliveryItems = async (
+        newDeliveryId: string,
+        oldItems: Array<typeof purchaseDeliveryItems.$inferSelect>,
+        overrideCostNodes?: PurchaseRepriceCostInput[] | null,
+      ) => {
+        if (overrideCostNodes) {
+          const createdIds = await insertCostNodesInput(newDeliveryId, overrideCostNodes);
+          const hasHierarchy = overrideCostNodes.some((cn) => cn.parentIndex != null);
+          const leafParentId = hasHierarchy ? (createdIds[0] ?? null) : null;
+          const oldLeaves = oldItems.filter((i) => i.purchaseItemId != null);
+          for (let i = 0; i < oldLeaves.length; i++) {
+            const leaf = oldLeaves[i]!;
+            const pi = refreshedById.get(leaf.purchaseItemId as string);
+            const origPi = poItemById.get(leaf.purchaseItemId as string);
+            if (!pi) continue;
+            const leafQty =
+              origPi && leaf.qty === origPi.qtyOrdered
+                ? pi.qtyOrdered
+                : Math.min(leaf.qty ?? pi.qtyOrdered, pi.qtyOrdered);
+            await createDeliveryItem(
+              {
+                deliveryId: newDeliveryId,
+                parentItemId: leafParentId,
+                purchaseItemId: pi.id,
+                description: leaf.description,
+                qty: leafQty,
+                costMinor: roundMoney(leafQty * pi.unitCostMinor),
+                sortOrder: overrideCostNodes.length + i,
+              },
+              tx,
+            );
+          }
+          return;
+        }
+
+        const oldToNewId = new Map<string, string>();
+        const remaining = new Set(oldItems.map((it) => it.id));
+        while (remaining.size > 0) {
+          let progressed = false;
+          for (const oldItem of oldItems) {
+            if (!remaining.has(oldItem.id)) continue;
+            if (oldItem.parentItemId && !oldToNewId.has(oldItem.parentItemId)) {
+              continue;
+            }
+            const newParentId = oldItem.parentItemId
+              ? (oldToNewId.get(oldItem.parentItemId) ?? null)
+              : null;
+
+            if (oldItem.purchaseItemId) {
+              const pi = refreshedById.get(oldItem.purchaseItemId);
+              const origPi = poItemById.get(oldItem.purchaseItemId);
+              if (!pi) {
+                remaining.delete(oldItem.id);
+                progressed = true;
+                continue;
+              }
+              const leafQty =
+                origPi && oldItem.qty === origPi.qtyOrdered
+                  ? pi.qtyOrdered
+                  : Math.min(oldItem.qty ?? pi.qtyOrdered, pi.qtyOrdered);
+              const created = await createDeliveryItem(
+                {
+                  deliveryId: newDeliveryId,
+                  parentItemId: newParentId,
+                  purchaseItemId: pi.id,
+                  description: oldItem.description,
+                  qty: leafQty,
+                  costMinor: roundMoney(leafQty * pi.unitCostMinor),
+                  sortOrder: oldItem.sortOrder,
+                },
+                tx,
+              );
+              oldToNewId.set(oldItem.id, created.id);
+            } else {
+              const created = await createDeliveryItem(
+                {
+                  deliveryId: newDeliveryId,
+                  parentItemId: newParentId,
+                  vendorId: oldItem.vendorId,
+                  description: oldItem.description,
+                  costMinor: oldItem.costMinor,
+                  sortOrder: oldItem.sortOrder,
+                },
+                tx,
+              );
+              oldToNewId.set(oldItem.id, created.id);
+            }
+            remaining.delete(oldItem.id);
+            progressed = true;
+          }
+          if (!progressed) break;
+        }
+      };
+
+      // 5. Recreate and commit transit hops first so the transit pool reflects new line values.
+      for (const trSnap of transitSnapshots) {
+        const newTr = await createDelivery(
+          {
+            kind: "transit",
+            date: trSnap.delivery.date,
+            biller: trSnap.delivery.biller,
+            purchaseId: trSnap.delivery.purchaseId,
+            createdByUserId: actorUserId,
+          },
+          tx,
+        );
+        await recreateDeliveryItems(newTr.id, trSnap.items, null);
+        await commitDelivery(newTr.id, actorUserId, { reason: auditNote }, tx);
+      }
+
+      // 6. Recreate and commit arrival deliveries with the same dates and cost-node structure
+      //    (or override with `input.costNodes` if provided).
+      for (let idx = 0; idx < arrivalSnapshots.length; idx++) {
+        const arrSnap = arrivalSnapshots[idx]!;
+        const newArr = await createDelivery(
+          {
+            kind: "arrival",
+            date: arrSnap.delivery.date,
+            biller: arrSnap.delivery.biller,
+            targetLocationId: arrSnap.delivery.targetLocationId,
+            purchaseId: arrSnap.delivery.purchaseId,
+            createdByUserId: actorUserId,
+          },
+          tx,
+        );
+        const overrideNodes = idx === 0 && input.costNodes ? input.costNodes : null;
+        await recreateDeliveryItems(newArr.id, arrSnap.items, overrideNodes);
+        await commitDelivery(
+          newArr.id,
+          actorUserId,
+          {
+            acknowledgeUnmapped: true,
+            acknowledgeZeroCost: false,
+            reason: auditNote,
+          },
+          tx,
+        );
+        finalDeliveryId = newArr.id;
+
+        const newArrItems = await tx
+          .select()
+          .from(purchaseDeliveryItems)
+          .where(eq(purchaseDeliveryItems.deliveryId, newArr.id));
+        const leafIdToPid = new Map<string, string>();
+        for (const di of newArrItems) {
+          if (di.purchaseItemId) leafIdToPid.set(di.id, di.purchaseItemId);
+          else newFreightMinor = roundMoney(newFreightMinor + di.costMinor);
+        }
+        const landings = await deliveryLeafLandings(newArr.id, tx);
+        for (const l of landings) {
+          const pid = leafIdToPid.get(l.itemId);
+          if (!pid) continue;
+          newLandedCostByItem.set(
+            pid,
+            roundMoney((newLandedCostByItem.get(pid) ?? 0) + l.landedCostMinor),
+          );
+          newLandedQtyByItem.set(pid, (newLandedQtyByItem.get(pid) ?? 0) + l.qty);
+          newFreightMinor = roundMoney(newFreightMinor + l.transitFreightMinor);
+        }
+      }
+    }
+
+    // 7. Bump PO revision and record audit reason on the PO header.
+    const nextMemo = purchase.memo?.trim()
+      ? `${purchase.memo.trim()}\n[Reprice] ${reasonText}`
+      : `[Reprice] ${reasonText}`;
+    await tx
+      .update(purchases)
+      .set({ memo: nextMemo })
+      .where(eq(purchases.id, purchase.id));
+    await bumpRevision(tx, purchase.id);
+
+    const updatedPurchase = (await tx.query.purchases.findFirst({
+      where: eq(purchases.id, purchase.id),
+    })) as Purchase;
+    const finalItems = await tx
+      .select()
+      .from(purchaseItems)
+      .where(eq(purchaseItems.purchaseId, purchase.id))
+      .orderBy(asc(purchaseItems.sortOrder));
+
+    const lineDiffs: PurchaseRepriceLineDiff[] = finalItems.map((newIt) => {
+      const oldIt = poItemById.get(newIt.id)!;
+      const oldQty = oldIt.qtyOrdered;
+      const newQty = newIt.qtyOrdered;
+      const oldUnitCostMinor = oldIt.unitCostMinor;
+      const newUnitCostMinor = newIt.unitCostMinor;
+      const oldLineTotalMinor = roundMoney(oldQty * oldUnitCostMinor);
+      const newLineTotalMinor = roundMoney(newQty * newUnitCostMinor);
+
+      const oldLandedCostMinor =
+        oldLandedCostByItem.get(newIt.id) ?? oldLineTotalMinor;
+      const oldLQty = oldLandedQtyByItem.get(newIt.id) ?? oldQty;
+      const oldLandedUnitCostMinor =
+        oldLQty > 0 ? roundMoney(oldLandedCostMinor / oldLQty) : oldUnitCostMinor;
+
+      const newLandedCostMinor =
+        newLandedCostByItem.get(newIt.id) ?? newLineTotalMinor;
+      const newLQty = newLandedQtyByItem.get(newIt.id) ?? newQty;
+      const newLandedUnitCostMinor =
+        newLQty > 0 ? roundMoney(newLandedCostMinor / newLQty) : newUnitCostMinor;
+
+      return {
+        itemId: newIt.id,
+        description: newIt.description,
+        variantId: newIt.variantId,
+        oldQty,
+        newQty,
+        oldUnitCostMinor,
+        newUnitCostMinor,
+        unitCostDeltaMinor: roundMoney(newUnitCostMinor - oldUnitCostMinor),
+        oldLineTotalMinor,
+        newLineTotalMinor,
+        lineTotalDeltaMinor: roundMoney(newLineTotalMinor - oldLineTotalMinor),
+        oldLandedUnitCostMinor,
+        newLandedUnitCostMinor,
+        landedUnitCostDeltaMinor: roundMoney(
+          newLandedUnitCostMinor - oldLandedUnitCostMinor,
+        ),
+        oldLandedCostMinor,
+        newLandedCostMinor,
+        landedCostDeltaMinor: roundMoney(newLandedCostMinor - oldLandedCostMinor),
+      };
+    });
+
+    return {
+      purchase: updatedPurchase,
+      reason: reasonText,
+      oldTotalMinor,
+      newTotalMinor,
+      totalDeltaMinor: roundMoney(newTotalMinor - oldTotalMinor),
+      oldFreightMinor,
+      newFreightMinor,
+      freightDeltaMinor: roundMoney(newFreightMinor - oldFreightMinor),
+      lines: lineDiffs,
+      lineDiffs,
+      deliveryId: finalDeliveryId,
+      supersededDeliveryIds,
+    };
+  });
+}
+
+// --- B. Purchase receipt preview ---
+
+export interface PurchaseReceiptPreviewLine {
+  itemId: string;
+  purchaseItem: Item;
+  variantId: string | null;
+  description: string | null;
+  qtyOrdered: number;
+  qtyDelivered: number;
+  plannedQty: number;
+  unitCostMinor: number;
+  baseCostMinor: number;
+  freightMinor: number;
+  transitFreightMinor: number;
+  landedCostMinor: number;
+  landedUnitCostMinor: number;
+  isStock: boolean;
+}
+
+export interface PurchaseReceiptPreview {
+  purchaseId: string;
+  deliveryId: string | null;
+  targetLocationId: string | null;
+  totalBaseCostMinor: number;
+  totalFreightMinor: number;
+  totalLandedCostMinor: number;
+  lines: PurchaseReceiptPreviewLine[];
+  unmappedLines: Item[];
+  zeroCostLines: Item[];
+  canCommit: boolean;
+}
+
+/**
+ * Preview the receipt of a purchase order before committing: per-line planned
+ * quantity, target location, landed cost after freight + transit pool, plus
+ * `unmappedLines` (lines with `variantId = null`) and `zeroCostLines` (lines
+ * with `unitCostMinor <= 0`) that would trigger receipt guards on `commitDelivery`.
+ */
+export async function purchaseReceiptPreview(
+  purchaseId: string,
+): Promise<PurchaseReceiptPreview> {
+  const purchase = await loadPurchase(purchaseId);
+  const poItems = await listItems(purchase.id);
+  const poItemById = new Map(poItems.map((it) => [it.id, it]));
+  const poItemIds = poItems.map((it) => it.id);
+
+  // Locate an open draft arrival delivery (or the latest committed arrival if already complete).
+  const deliveryIds = new Set<string>();
+  const direct = await db
+    .select({ id: purchaseDeliveries.id })
+    .from(purchaseDeliveries)
+    .where(eq(purchaseDeliveries.purchaseId, purchase.id));
+  for (const d of direct) deliveryIds.add(d.id);
+  if (poItemIds.length > 0) {
+    const viaLeaves = await db
+      .select({ deliveryId: purchaseDeliveryItems.deliveryId })
+      .from(purchaseDeliveryItems)
+      .where(inArray(purchaseDeliveryItems.purchaseItemId, poItemIds));
+    for (const l of viaLeaves) deliveryIds.add(l.deliveryId);
+  }
+
+  const candidateDeliveries =
+    deliveryIds.size > 0
+      ? await db
+          .select()
+          .from(purchaseDeliveries)
+          .where(
+            and(
+              inArray(purchaseDeliveries.id, [...deliveryIds]),
+              eq(purchaseDeliveries.kind, "arrival"),
+            ),
+          )
+          .orderBy(desc(purchaseDeliveries.createdAt))
+      : [];
+
+  const activeDelivery =
+    candidateDeliveries.find((d) => d.status === "draft") ??
+    candidateDeliveries.find((d) => d.status === "delivered") ??
+    null;
+
+  const targetLocationId = activeDelivery?.targetLocationId ?? null;
+  const pool = await transitRateByPurchaseItem(db, poItemIds);
+
+  const previewByItem = new Map<
+    string,
+    {
+      plannedQty: number;
+      baseCostMinor: number;
+      freightMinor: number;
+      transitFreightMinor: number;
+      landedCostMinor: number;
+    }
+  >();
+
+  if (activeDelivery) {
+    const delItems = await db
+      .select()
+      .from(purchaseDeliveryItems)
+      .where(eq(purchaseDeliveryItems.deliveryId, activeDelivery.id))
+      .orderBy(asc(purchaseDeliveryItems.sortOrder));
+    const leaves = delItems.filter((i) => i.purchaseItemId != null);
+
+    if (leaves.length > 0) {
+      const leafIdToPid = new Map<string, string>();
+      for (const l of leaves) {
+        if (l.purchaseItemId) leafIdToPid.set(l.id, l.purchaseItemId);
+      }
+      const landings = await deliveryLeafLandings(activeDelivery.id);
+      for (const l of landings) {
+        const pid = leafIdToPid.get(l.itemId);
+        if (!pid) continue;
+        const cur = previewByItem.get(pid) ?? {
+          plannedQty: 0,
+          baseCostMinor: 0,
+          freightMinor: 0,
+          transitFreightMinor: 0,
+          landedCostMinor: 0,
+        };
+        cur.plannedQty += l.qty;
+        cur.baseCostMinor = roundMoney(cur.baseCostMinor + l.baseCostMinor);
+        cur.freightMinor = roundMoney(cur.freightMinor + l.freightMinor);
+        cur.transitFreightMinor = roundMoney(
+          cur.transitFreightMinor + l.transitFreightMinor,
+        );
+        cur.landedCostMinor = roundMoney(cur.landedCostMinor + l.landedCostMinor);
+        previewByItem.set(pid, cur);
+      }
+    } else {
+      // Draft has cost nodes only; simulate receiving all remaining PO quantities.
+      const virtualLeaves = poItems.map((pi, idx) => {
+        const rem = Math.max(0, pi.qtyOrdered - pi.qtyDelivered);
+        return {
+          id: `virtual_${pi.id}`,
+          deliveryId: activeDelivery.id,
+          parentItemId: null,
+          purchaseItemId: pi.id,
+          vendorId: null,
+          description: pi.description ?? "",
+          qty: rem,
+          costMinor: roundMoney(rem * pi.unitCostMinor),
+          allocatedFreightMinor: null,
+          sortOrder: idx,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        };
+      });
+      const freightByLeaf = allocateFreightByValue(
+        [...delItems, ...virtualLeaves],
+        virtualLeaves,
+        poItemById,
+      );
+      for (const vl of virtualLeaves) {
+        const pid = vl.purchaseItemId;
+        const pi = poItemById.get(pid)!;
+        const isStock = pi.variantId != null;
+        const freight = freightByLeaf.get(vl.id) ?? 0;
+        const rate = pool.get(pid)?.ratePerUnit ?? 0;
+        const transit = isStock ? roundMoney(vl.qty * rate) : 0;
+        const landed = roundMoney(vl.costMinor + freight + transit);
+        previewByItem.set(pid, {
+          plannedQty: vl.qty,
+          baseCostMinor: vl.costMinor,
+          freightMinor: freight,
+          transitFreightMinor: transit,
+          landedCostMinor: landed,
+        });
+      }
+    }
+  }
+
+  const lines: PurchaseReceiptPreviewLine[] = poItems.map((pi) => {
+    const isStock = pi.variantId != null;
+    const staged = previewByItem.get(pi.id);
+    const plannedQty = staged
+      ? staged.plannedQty
+      : activeDelivery
+        ? 0
+        : Math.max(0, pi.qtyOrdered - pi.qtyDelivered);
+    const baseCostMinor = staged
+      ? staged.baseCostMinor
+      : roundMoney(plannedQty * pi.unitCostMinor);
+    const freightMinor = staged ? staged.freightMinor : 0;
+    const rate = pool.get(pi.id)?.ratePerUnit ?? 0;
+    const transitFreightMinor = staged
+      ? staged.transitFreightMinor
+      : isStock
+        ? roundMoney(plannedQty * rate)
+        : 0;
+    const landedCostMinor = staged
+      ? staged.landedCostMinor
+      : roundMoney(baseCostMinor + freightMinor + transitFreightMinor);
+    const landedUnitCostMinor =
+      plannedQty > 0 ? roundMoney(landedCostMinor / plannedQty) : 0;
+
+    return {
+      itemId: pi.id,
+      purchaseItem: pi,
+      variantId: pi.variantId,
+      description: pi.description,
+      qtyOrdered: pi.qtyOrdered,
+      qtyDelivered: pi.qtyDelivered,
+      plannedQty,
+      unitCostMinor: pi.unitCostMinor,
+      baseCostMinor,
+      freightMinor,
+      transitFreightMinor,
+      landedCostMinor,
+      landedUnitCostMinor,
+      isStock,
+    };
+  });
+
+  const unmappedPoLines = poItems.filter((pi) => pi.variantId == null);
+  const zeroCostPoLines = poItems.filter((pi) => pi.unitCostMinor <= 0);
+
+  const totalBaseCostMinor = roundMoney(
+    lines.reduce((s, l) => s + l.baseCostMinor, 0),
+  );
+  const totalFreightMinor = roundMoney(
+    lines.reduce((s, l) => s + l.freightMinor + l.transitFreightMinor, 0),
+  );
+  const totalLandedCostMinor = roundMoney(
+    lines.reduce((s, l) => s + l.landedCostMinor, 0),
+  );
+
+  return {
+    purchaseId: purchase.id,
+    deliveryId: activeDelivery?.id ?? null,
+    targetLocationId,
+    totalBaseCostMinor,
+    totalFreightMinor,
+    totalLandedCostMinor,
+    lines,
+    unmappedLines: unmappedPoLines,
+    zeroCostLines: zeroCostPoLines,
+    canCommit: unmappedPoLines.length === 0 && zeroCostPoLines.length === 0,
+  };
+}
+
+// --- C. Invoice identity + matching ---
+
+export interface InvoiceLineInput {
+  vendorCode: string;
+  qty: number;
+  unitCostMinor: number;
+  taxPct?: number | null;
+  lineTotalMinor?: number | null;
+}
+
+export interface InvoiceInput {
+  number: string;
+  date: string;
+  vendorName: string;
+  freightMinor?: number | null;
+  totalMinor?: number | null;
+  lines: InvoiceLineInput[];
+}
+
+export interface InvoiceMatchedLine {
+  invoiceLineIndex: number;
+  vendorCode: string;
+  itemId: string;
+  purchaseItem: Item;
+  matchedVia: "vendor_code" | "sku" | "description";
+  oldQty: number;
+  newQty: number;
+  qtyDiff: number;
+  oldUnitCostMinor: number;
+  newUnitCostMinor: number;
+  unitCostDiffMinor: number;
+  taxPct: number | null;
+  oldLineTotalMinor: number;
+  recomputedLineTotalMinor: number;
+  printedLineTotalMinor: number;
+  lineRoundingDeltaMinor: number;
+}
+
+export interface InvoiceUnmatchedLine {
+  invoiceLineIndex: number;
+  vendorCode: string;
+  qty: number;
+  unitCostMinor: number;
+  lineTotalMinor: number;
+  reason: string;
+}
+
+export interface InvoiceAmbiguousLine {
+  invoiceLineIndex: number;
+  vendorCode: string;
+  qty: number;
+  unitCostMinor: number;
+  candidateItemIds: string[];
+  candidateItems: Item[];
+}
+
+export interface InvoiceRepricePreview {
+  purchaseId: string;
+  invoiceNumber: string;
+  invoiceDate: string;
+  invoiceVendorName: string;
+  vendorMatched: boolean;
+  vendorMatchVia: "name" | "legal_name" | "alias" | null;
+  vendorWarning: string | null;
+  matchedLines: InvoiceMatchedLine[];
+  unmatchedLines: InvoiceUnmatchedLine[];
+  ambiguousLines: InvoiceAmbiguousLine[];
+  oldTotalMinor: number;
+  recomputedTotalMinor: number;
+  invoiceTotalMinor: number;
+  roundingDeltaMinor: number;
+  freightMinor: number;
+  canApply: boolean;
+}
+
+/**
+ * Deterministic invoice-to-PO matcher.
+ *
+ * - Checks `invoice.vendorName` against the PO vendor's `name`, `legalName`, and
+ *   `vendor_aliases`; warns when unmatched without blocking.
+ * - Matches each invoice line to a PO line by `vendor_variant_codes` for the
+ *   PO's vendor, falling back to variant SKU/barcode and line description.
+ * - Returns matched/unmatched/ambiguous lines, qty/price diffs, recomputed 2-dp
+ *   total, and `roundingDeltaMinor` so the caller can reconcile rounding before
+ *   applying.
+ */
+export async function previewInvoiceReprice(
+  purchaseId: string,
+  invoice: InvoiceInput,
+): Promise<InvoiceRepricePreview> {
+  const purchase = await loadPurchase(purchaseId);
+  const poItems = await listItems(purchase.id);
+
+  // 1. Vendor identity check (warn, do not block).
+  let vendorMatched = false;
+  let vendorMatchVia: "name" | "legal_name" | "alias" | null = null;
+  let vendorWarning: string | null = null;
+
+  if (purchase.vendorId) {
+    const match = await matchVendorIdentity(purchase.vendorId, invoice.vendorName);
+    vendorMatched = match.matched;
+    vendorMatchVia = match.matchedVia;
+    if (!vendorMatched) {
+      vendorWarning = `Invoice vendor "${invoice.vendorName}" does not match vendor "${purchase.snapshotVendorName}", its legal name, or any alias`;
+    }
+  } else {
+    const a = invoice.vendorName.trim().toLowerCase();
+    const b = purchase.snapshotVendorName.trim().toLowerCase();
+    vendorMatched = Boolean(a && a === b);
+    vendorMatchVia = vendorMatched ? "name" : null;
+    if (!vendorMatched) {
+      vendorWarning = `Invoice vendor "${invoice.vendorName}" does not match PO vendor "${purchase.snapshotVendorName}"`;
+    }
+  }
+
+  // 2. Load vendor codes and variant/product metadata for deterministic matching.
+  const variantIds = [
+    ...new Set(
+      poItems.map((it) => it.variantId).filter((v): v is string => v != null),
+    ),
+  ];
+
+  const codesByLower = new Map<string, Set<string>>(); // lower(code) → Set<variantId>
+  if (purchase.vendorId) {
+    const vvcRows = await db
+      .select()
+      .from(vendorVariantCodes)
+      .where(eq(vendorVariantCodes.vendorId, purchase.vendorId));
+    for (const r of vvcRows) {
+      const k = r.code.trim().toLowerCase();
+      const set = codesByLower.get(k) ?? new Set<string>();
+      set.add(r.variantId);
+      codesByLower.set(k, set);
+    }
+  }
+
+  const variantsById = new Map<
+    string,
+    { sku: string; barcode: string | null; label: string | null; productName: string }
+  >();
+  if (variantIds.length > 0) {
+    const vRows = await db
+      .select({
+        id: productVariants.id,
+        sku: productVariants.sku,
+        barcode: productVariants.barcode,
+        label: productVariants.label,
+        productName: products.name,
+      })
+      .from(productVariants)
+      .innerJoin(products, eq(products.id, productVariants.productId))
+      .where(inArray(productVariants.id, variantIds));
+    for (const r of vRows) {
+      variantsById.set(r.id, {
+        sku: r.sku,
+        barcode: r.barcode,
+        label: r.label,
+        productName: r.productName,
+      });
+    }
+  }
+
+  const matchedLines: InvoiceMatchedLine[] = [];
+  const unmatchedLines: InvoiceUnmatchedLine[] = [];
+  const ambiguousLines: InvoiceAmbiguousLine[] = [];
+
+  for (let idx = 0; idx < invoice.lines.length; idx++) {
+    const invLine = invoice.lines[idx]!;
+    const rawCode = (invLine.vendorCode ?? "").trim();
+    const normCode = rawCode.toLowerCase();
+
+    let candidates: Item[] = [];
+    let matchedVia: "vendor_code" | "sku" | "description" = "vendor_code";
+
+    // Priority 1: vendor_variant_codes for this PO's vendor.
+    if (normCode && codesByLower.has(normCode)) {
+      const matchedVariantIds = codesByLower.get(normCode)!;
+      candidates = poItems.filter(
+        (it) => it.variantId != null && matchedVariantIds.has(it.variantId),
+      );
+      matchedVia = "vendor_code";
+    }
+
+    // Priority 2: variant SKU or barcode.
+    if (candidates.length === 0 && normCode) {
+      candidates = poItems.filter((it) => {
+        if (!it.variantId) return false;
+        const meta = variantsById.get(it.variantId);
+        if (!meta) return false;
+        return (
+          meta.sku.trim().toLowerCase() === normCode ||
+          (meta.barcode != null && meta.barcode.trim().toLowerCase() === normCode)
+        );
+      });
+      if (candidates.length > 0) matchedVia = "sku";
+    }
+
+    // Priority 3: PO line description / variant label / product name (exact, then substring).
+    if (candidates.length === 0 && normCode) {
+      candidates = poItems.filter((it) => {
+        const desc = it.description?.trim().toLowerCase() ?? "";
+        const meta = it.variantId ? variantsById.get(it.variantId) : undefined;
+        const label = meta?.label?.trim().toLowerCase() ?? "";
+        const pname = meta?.productName?.trim().toLowerCase() ?? "";
+        const full = `${pname} ${label}`.trim();
+        return (
+          desc === normCode ||
+          label === normCode ||
+          pname === normCode ||
+          full === normCode
+        );
+      });
+      if (candidates.length === 0 && normCode.length >= 3) {
+        candidates = poItems.filter((it) => {
+          const desc = it.description?.trim().toLowerCase() ?? "";
+          const meta = it.variantId ? variantsById.get(it.variantId) : undefined;
+          const label = meta?.label?.trim().toLowerCase() ?? "";
+          const pname = meta?.productName?.trim().toLowerCase() ?? "";
+          const full = `${pname} ${label} ${desc}`.trim();
+          return (
+            (desc.length > 0 && (desc.includes(normCode) || normCode.includes(desc))) ||
+            (full.length > 0 && full.includes(normCode))
+          );
+        });
+      }
+      if (candidates.length > 0) matchedVia = "description";
+    }
+
+    if (candidates.length === 1) {
+      const poItem = candidates[0]!;
+      const oldQty = poItem.qtyOrdered;
+      const newQty = invLine.qty;
+      const oldUnitCostMinor = poItem.unitCostMinor;
+      const newUnitCostMinor = roundMoney(invLine.unitCostMinor);
+      const oldLineTotalMinor = roundMoney(oldQty * oldUnitCostMinor);
+      const recomputedLineTotalMinor = roundMoney(newQty * newUnitCostMinor);
+      const printedLineTotalMinor =
+        invLine.lineTotalMinor != null
+          ? roundMoney(invLine.lineTotalMinor)
+          : roundMoney(newQty * invLine.unitCostMinor);
+      const lineRoundingDeltaMinor = roundMoney(
+        printedLineTotalMinor - recomputedLineTotalMinor,
+      );
+
+      matchedLines.push({
+        invoiceLineIndex: idx,
+        vendorCode: rawCode,
+        itemId: poItem.id,
+        purchaseItem: poItem,
+        matchedVia,
+        oldQty,
+        newQty,
+        qtyDiff: newQty - oldQty,
+        oldUnitCostMinor,
+        newUnitCostMinor,
+        unitCostDiffMinor: roundMoney(newUnitCostMinor - oldUnitCostMinor),
+        taxPct: invLine.taxPct !== undefined ? invLine.taxPct : poItem.taxPct,
+        oldLineTotalMinor,
+        recomputedLineTotalMinor,
+        printedLineTotalMinor,
+        lineRoundingDeltaMinor,
+      });
+    } else if (candidates.length === 0) {
+      unmatchedLines.push({
+        invoiceLineIndex: idx,
+        vendorCode: rawCode,
+        qty: invLine.qty,
+        unitCostMinor: roundMoney(invLine.unitCostMinor),
+        lineTotalMinor:
+          invLine.lineTotalMinor != null
+            ? roundMoney(invLine.lineTotalMinor)
+            : roundMoney(invLine.qty * invLine.unitCostMinor),
+        reason: `No PO line matched vendor code or description "${rawCode}"`,
+      });
+    } else {
+      ambiguousLines.push({
+        invoiceLineIndex: idx,
+        vendorCode: rawCode,
+        qty: invLine.qty,
+        unitCostMinor: roundMoney(invLine.unitCostMinor),
+        candidateItemIds: candidates.map((c) => c.id),
+        candidateItems: candidates,
+      });
+    }
+  }
+
+  const oldTotalMinor = roundMoney(
+    poItems.reduce((s, it) => s + roundMoney(it.qtyOrdered * it.unitCostMinor), 0),
+  );
+
+  // Recomputed 2-dp total across the invoice lines vs. printed invoice total.
+  const recomputedTotalMinor = roundMoney(
+    invoice.lines.reduce(
+      (s, l) => s + roundMoney(l.qty * roundMoney(l.unitCostMinor)),
+      0,
+    ),
+  );
+  const printedLinesSum = roundMoney(
+    invoice.lines.reduce(
+      (s, l) =>
+        s +
+        (l.lineTotalMinor != null
+          ? roundMoney(l.lineTotalMinor)
+          : roundMoney(l.qty * l.unitCostMinor)),
+      0,
+    ),
+  );
+  const invoiceTotalMinor =
+    invoice.totalMinor != null ? roundMoney(invoice.totalMinor) : printedLinesSum;
+  const roundingDeltaMinor = roundMoney(invoiceTotalMinor - recomputedTotalMinor);
+
+  return {
+    purchaseId: purchase.id,
+    invoiceNumber: invoice.number,
+    invoiceDate: invoice.date,
+    invoiceVendorName: invoice.vendorName,
+    vendorMatched,
+    vendorMatchVia,
+    vendorWarning,
+    matchedLines,
+    unmatchedLines,
+    ambiguousLines,
+    oldTotalMinor,
+    recomputedTotalMinor,
+    invoiceTotalMinor,
+    roundingDeltaMinor,
+    freightMinor: invoice.freightMinor != null ? roundMoney(invoice.freightMinor) : 0,
+    canApply:
+      matchedLines.length > 0 &&
+      unmatchedLines.length === 0 &&
+      ambiguousLines.length === 0 &&
+      roundingDeltaMinor === 0,
+  };
+}
+
+/**
+ * Apply an invoice reprice through `repricePurchase` (Section A).
+ * Accepts either an options object `{ purchaseId, invoice, invoiceId?, reason, userId? }`
+ * or positional arguments `(purchaseId, invoice, reason, userId?)`.
+ */
+export async function applyInvoiceReprice(
+  purchaseIdOrInput:
+    | string
+    | {
+        purchaseId: string;
+        invoice: InvoiceInput;
+        invoiceId?: string | null;
+        reason: string;
+        userId?: string;
+      },
+  invoice?: InvoiceInput,
+  reason?: string,
+  userId?: string,
+): Promise<PurchaseRepriceResult> {
+  const params =
+    typeof purchaseIdOrInput === "string"
+      ? {
+          purchaseId: purchaseIdOrInput,
+          invoice: invoice as InvoiceInput,
+          invoiceId: null,
+          reason: reason ?? "Invoice reprice",
+          userId,
+        }
+      : purchaseIdOrInput;
+
+  const preview = await previewInvoiceReprice(params.purchaseId, params.invoice);
+  if (preview.unmatchedLines.length > 0) {
+    throw new PurchaseError(
+      "INVALID_INPUT",
+      `cannot apply invoice with unmatched lines: ${preview.unmatchedLines.map((u) => u.vendorCode).join(", ")}`,
+    );
+  }
+  if (preview.ambiguousLines.length > 0) {
+    throw new PurchaseError(
+      "INVALID_INPUT",
+      `cannot apply invoice with ambiguous lines: ${preview.ambiguousLines.map((a) => a.vendorCode).join(", ")}`,
+    );
+  }
+
+  const lines: PurchaseRepriceLineInput[] = preview.matchedLines.map((m) => ({
+    itemId: m.itemId,
+    qty: m.newQty,
+    unitCostMinor: m.newUnitCostMinor,
+    taxPct: m.taxPct,
+  }));
+
+  const costNodes: PurchaseRepriceCostInput[] | undefined =
+    params.invoice.freightMinor != null
+      ? params.invoice.freightMinor > 0
+        ? [
+            {
+              description: "Invoice freight",
+              costMinor: roundMoney(params.invoice.freightMinor),
+            },
+          ]
+        : []
+      : undefined;
+
+  const expectedTotalMinor =
+    params.invoice.totalMinor != null
+      ? roundMoney(params.invoice.totalMinor)
+      : preview.roundingDeltaMinor !== 0
+        ? preview.invoiceTotalMinor
+        : preview.recomputedTotalMinor;
+
+  const result = await repricePurchase({
+    purchaseId: params.purchaseId,
+    lines,
+    costNodes,
+    reason: params.reason,
+    expectedTotalMinor,
+    userId: params.userId,
+  });
+
+  const docRef = params.invoiceId?.trim() || params.invoice.number?.trim();
+  if (docRef) {
+    await db
+      .update(purchases)
+      .set({ sourceDocument: docRef })
+      .where(eq(purchases.id, params.purchaseId));
+    result.purchase = await loadPurchase(params.purchaseId);
+  }
+
+  return result;
+}
+

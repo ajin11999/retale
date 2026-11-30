@@ -28,6 +28,7 @@ import {
   updateDelivery,
   updateDeliveryItem,
 } from "./delivery-service.ts";
+import { PurchaseError, purchaseReceiptPreview } from "./purchase-service.ts";
 
 let userId: string;
 
@@ -44,6 +45,7 @@ async function wipe(): Promise<void> {
     "purchase_sections",
     "purchases",
     "vendor_ledger",
+    "vendor_aliases",
     "vendors",
     "product_variants",
     "products",
@@ -1476,5 +1478,159 @@ describe("transit deliveries", () => {
       updateDelivery(t.id, { targetLocationId: locationId }),
       "INVALID_INPUT",
     );
+  });
+
+  test("multi-line decimal costMinor sums round cleanly and post purchase_on_account without float drift", async () => {
+    const locationId = await seedLocation();
+    const vendorId = await seedVendor();
+    const v1 = await seedVariant();
+    const v2 = await seedVariant();
+    const v3 = await seedVariant();
+
+    // 419.45 + 1680 + 4063.10 in IEEE-754 float produces 6162.550000000001
+    const p1 = await seedPurchaseItem({ variantId: v1, qtyOrdered: 10, unitCostMinor: 41.94, vendorId });
+    const p2 = await seedPurchaseItem({ variantId: v2, qtyOrdered: 10, unitCostMinor: 168, vendorId });
+    const p3 = await seedPurchaseItem({ variantId: v3, qtyOrdered: 10, unitCostMinor: 406.31, vendorId });
+
+    const delivery = await createDelivery({
+      date: "2026-10-24",
+      targetLocationId: locationId,
+      createdByUserId: userId,
+    });
+    await createDeliveryItem({
+      deliveryId: delivery.id,
+      purchaseItemId: p1.itemId,
+      description: "Line 1",
+      qty: 10,
+      costMinor: 419.45,
+    });
+    await createDeliveryItem({
+      deliveryId: delivery.id,
+      purchaseItemId: p2.itemId,
+      description: "Line 2",
+      qty: 10,
+      costMinor: 1680,
+    });
+    await createDeliveryItem({
+      deliveryId: delivery.id,
+      purchaseItemId: p3.itemId,
+      description: "Line 3",
+      qty: 10,
+      costMinor: 4063.1,
+    });
+
+    await commitDelivery(delivery.id, userId);
+
+    const ledger = await ledgerFor(vendorId);
+    expect(ledger).toHaveLength(1);
+    expect(ledger[0]?.type).toBe("purchase_on_account");
+    expect(ledger[0]?.amountMinor).toBe(6162.55);
+    expect((await getVendor(vendorId))?.balanceMinor).toBe(6162.55);
+  });
+});
+
+describe("receipt guards on commitDelivery & purchaseReceiptPreview", () => {
+  test("receiving a PO with an unmapped line throws UNMAPPED_LINES unless acknowledged", async () => {
+    const locationId = await seedLocation();
+    const variantId = await seedVariant();
+    const { purchaseId, itemId: stockItemId } = await seedPurchaseItem({
+      variantId,
+      qtyOrdered: 5,
+      unitCostMinor: 1000,
+    });
+    const unmappedItemId = ulid();
+    await db.insert(purchaseItems).values({
+      id: unmappedItemId,
+      purchaseId,
+      variantId: null,
+      description: "6205ZZ Mystery Bearing",
+      qtyOrdered: 10,
+      unitCostMinor: 500,
+    });
+
+    const delivery = await createDelivery({
+      date: "2026-10-25",
+      targetLocationId: locationId,
+      purchaseId,
+      createdByUserId: userId,
+    });
+    await createDeliveryItem({
+      deliveryId: delivery.id,
+      purchaseItemId: stockItemId,
+      description: "Mapped Stock Item",
+      qty: 5,
+      costMinor: 5000,
+    });
+
+    // Preview surfaces the unmapped line before committing.
+    const preview = await purchaseReceiptPreview(purchaseId);
+    expect(preview.unmappedLines.map((l) => l.id)).toEqual([unmappedItemId]);
+    expect(preview.canCommit).toBe(false);
+
+    // Committing without acknowledgeUnmapped throws PurchaseError("UNMAPPED_LINES").
+    const err = await commitDelivery(delivery.id, userId).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(PurchaseError);
+    expect((err as PurchaseError).code).toBe("UNMAPPED_LINES");
+    expect((err as PurchaseError).message).toContain(unmappedItemId);
+    expect((err as PurchaseError).message).toContain("6205ZZ Mystery Bearing");
+
+    // Nothing was received when the guard rejected the commit.
+    expect(await stockAt(variantId, locationId)).toBeUndefined();
+
+    // Committing with acknowledgeUnmapped: true succeeds.
+    const committed = await commitDelivery(delivery.id, userId, {
+      acknowledgeUnmapped: true,
+    });
+    expect(committed.status).toBe("delivered");
+    expect((await stockAt(variantId, locationId))?.qty).toBe(5);
+  });
+
+  test("receiving a zero-cost stock line throws ZERO_COST_LINES unless acknowledged", async () => {
+    const locationId = await seedLocation();
+    const variantId = await seedVariant();
+    const { purchaseId, itemId } = await seedPurchaseItem({
+      variantId,
+      qtyOrdered: 4,
+      unitCostMinor: 0,
+    });
+
+    const delivery = await createDelivery({
+      date: "2026-10-25",
+      targetLocationId: locationId,
+      purchaseId,
+      createdByUserId: userId,
+    });
+    await createDeliveryItem({
+      deliveryId: delivery.id,
+      purchaseItemId: itemId,
+      description: "Free sample bearing",
+      qty: 4,
+      costMinor: 0,
+    });
+
+    const preview = await purchaseReceiptPreview(purchaseId);
+    expect(preview.zeroCostLines.map((l) => l.id)).toEqual([itemId]);
+    expect(preview.canCommit).toBe(false);
+
+    const err = await commitDelivery(delivery.id, userId).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(PurchaseError);
+    expect((err as PurchaseError).code).toBe("ZERO_COST_LINES");
+    expect((err as PurchaseError).message).toContain(itemId);
+
+    // Nothing was received.
+    expect(await stockAt(variantId, locationId)).toBeUndefined();
+
+    // Committing with acknowledgeZeroCost: true succeeds.
+    const committed = await commitDelivery(delivery.id, userId, {
+      acknowledgeZeroCost: true,
+    });
+    expect(committed.status).toBe("delivered");
+    expect((await stockAt(variantId, locationId))?.qty).toBe(4);
   });
 });

@@ -136,6 +136,24 @@ workshop-only change needs neither `up -d --build` nor the *other* app's build.
 - **Backups:** see the next section — the database has no cloud copy, so
   schedule `bun run backup` on the host.
 
+## Agent credentials
+
+Open the [Retale Cast project](../packages/cast/README.md) in your agent client
+to review and approve saved work in chat. Configure Retale's server-side agents
+through the authenticated `saveAgent` API. Retale encrypts stored keys in MariaDB
+using a dedicated key derived from the deployment's `TWO_FACTOR_ENC_KEY`.
+Keep that server secret available when restoring a database backup. To rotate
+an agent key, supply the replacement to `saveAgent`. The next request uses the
+saved key while the API keeps running.
+
+Existing server credential references are also supported. They use a key such
+as `RETALE_AGENT_INVOICE_KEY` and its matching `RETALE_AGENT_INVOICE_BASE_URL`
+in the restricted `.env.prod.agents` file.
+
+Use `testAgentConnection` to verify the endpoint and `assignAgent` to select it
+for a task. Invoice extraction requires vision capability. RFQ drafting and
+improvement prompt generation require text capability.
+
 ## Backup & restore
 
 `bun run backup` snapshots everything stateful — a gzipped `mariadb-dump` of

@@ -159,8 +159,8 @@
   `);
 
   const CommitDelivery = graphql(`
-    mutation ConsoleCommitDelivery($id: ID!) {
-      commitDelivery(id: $id) {
+    mutation ConsoleCommitDelivery($id: ID!, $acknowledgeUnmapped: Boolean) {
+      commitDelivery(id: $id, acknowledgeUnmapped: $acknowledgeUnmapped) {
         id
         status
         deliveredAt
@@ -826,7 +826,24 @@
     busy = true;
     error = null;
     try {
-      const res = await CommitDelivery.mutate({ id: delivery.id });
+      let res = await CommitDelivery.mutate({
+        id: delivery.id,
+        acknowledgeUnmapped: false,
+      });
+      if (res.errors?.length) {
+        const message = res.errors[0].message;
+        // Free-text PO lines (no product) need an explicit acknowledgement:
+        // they keep their cost but cannot be stocked. Confirm, then retry.
+        if (
+          message.startsWith("cannot receive PO with unmapped lines") &&
+          confirm(t("deliveryDetail.confirmUnmapped"))
+        ) {
+          res = await CommitDelivery.mutate({
+            id: delivery.id,
+            acknowledgeUnmapped: true,
+          });
+        }
+      }
       if (res.errors?.length) {
         error = res.errors[0].message;
         return;

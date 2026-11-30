@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../auth/auth_service.dart';
 import '../cache/cart_store.dart';
 import '../cache/product_cache.dart';
+import '../cache/quick_picker_cache.dart';
 import '../cache/session_store.dart';
 import '../config/app_config.dart';
 import '../graphql/graphql_service.dart';
@@ -16,6 +17,7 @@ import '../models/customer.dart';
 import '../models/money.dart';
 import '../models/pos.dart';
 import '../models/product.dart';
+import '../models/quick_picker.dart';
 import '../receipt/receipt.dart';
 import '../receipt/receipt_service.dart';
 import '../receipt/send_receipt_dialog.dart';
@@ -23,10 +25,21 @@ import '../sync/connectivity.dart';
 import '../sync/sync_service.dart';
 import '../widgets/common.dart';
 import '../widgets/language_selector_button.dart';
+import '../widgets/quick_picker_grid.dart';
 import 'order_history_screen.dart';
 import 'router_screen.dart';
 
-/// The register: product search on the left, the live cart on the right.
+const _newCartShortcut = SingleActivator(
+  LogicalKeyboardKey.semicolon,
+  control: true,
+);
+const _chargeShortcut = SingleActivator(
+  LogicalKeyboardKey.slash,
+  control: true,
+);
+const _searchSlashShortcut = SingleActivator(LogicalKeyboardKey.slash);
+
+/// The register: curated picks and catalog search share one active cart.
 class RegisterScreen extends StatefulWidget {
   const RegisterScreen({super.key, required this.session});
 
@@ -39,14 +52,26 @@ class RegisterScreen extends StatefulWidget {
 class _RegisterScreenState extends State<RegisterScreen> {
   Register _register = Register();
   final _searchController = TextEditingController();
+  final _searchFocus = FocusNode();
   final _cache = ProductCache.instance;
   final _sync = SyncService.instance;
   final _connectivity = ConnectivityService.instance;
 
   Timer? _debounce;
   String _query = '';
+  bool _searchActive = false;
+  List<CatalogVariant> _results = [];
   bool _catalogLoading = false;
   String? _catalogError;
+  QuickPickerLayout? _pickerLayout;
+  String? _selectedGroupKey;
+  bool? _preferGrid;
+  bool _pickerLoading = false;
+  bool _pickerUnavailable = false;
+  bool _pickerStale = false;
+
+  bool get _showGrid =>
+      !_searchActive && (_preferGrid ?? (_pickerLayout?.hasItems ?? false));
 
   /// The most recent completed sale, kept so Ctrl+P can reprint it.
   _CompletedSale? _lastSale;
@@ -54,13 +79,12 @@ class _RegisterScreenState extends State<RegisterScreen> {
   @override
   void initState() {
     super.initState();
+    _results = _cache.searchVariants('');
     _restoreCarts();
     _connectivity.addListener(_onConnectivityChanged);
-    _refreshCatalog();
+    _refreshRegister();
     _sync.flushQueue();
-    // F9 charges the active cart. Handled at the keyboard level (rather than via
-    // CallbackShortcuts) so it fires even while the catalog search field holds
-    // focus — on web a focused text input otherwise swallows the key.
+    // Handle register keys here so they also work with focus in search on web.
     HardwareKeyboard.instance.addHandler(_handleKey);
   }
 
@@ -70,6 +94,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
     _debounce?.cancel();
     _connectivity.removeListener(_onConnectivityChanged);
     _searchController.dispose();
+    _searchFocus.dispose();
     _register.removeListener(_persistCarts);
     _register.dispose();
     super.dispose();
@@ -79,9 +104,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
   /// app restart. Runs before the cashier can touch the placeholder register, so
   /// it only swaps in the saved carts when nothing has been rung yet.
   Future<void> _restoreCarts() async {
-    final posId = AppConfig.instance.posId;
-    final restored =
-        posId == null ? null : await CartStore.instance.load(posId);
+    final restored = await CartStore.instance.load(widget.session.posId);
     if (!mounted) {
       restored?.dispose();
       return;
@@ -93,44 +116,92 @@ class _RegisterScreenState extends State<RegisterScreen> {
       restored?.dispose();
     }
     _register.addListener(_persistCarts);
+    if (!_register.isPristine && !identical(_register, restored)) {
+      _persistCarts();
+    }
     setState(() {});
   }
 
   /// Save the register on every edit so a parked sale is never lost. Writes
   /// coalesce in [CartStore], so rapid edits don't hammer storage.
   void _persistCarts() {
-    final posId = AppConfig.instance.posId;
-    if (posId != null) CartStore.instance.save(posId, _register);
+    CartStore.instance.save(widget.session.posId, _register);
   }
 
   bool _isOpeningCheckout = false;
-  DateTime? _lastF9PressTime;
+  DateTime? _lastChargeShortcutPressTime;
 
-  /// Global key handler for the register. Only acts while the register is the
-  /// frontmost route, so F9 doesn't re-fire behind an open dialog or sheet.
+  String get _chargeButtonLabel => tr('register.charge', {
+    'shortcut': 'Ctrl+${_chargeShortcut.trigger.keyLabel}',
+  });
+
+  /// Register shortcuts stay on the frontmost route.
   bool _handleKey(KeyEvent event) {
-    if (event is! KeyDownEvent || event.logicalKey != LogicalKeyboardKey.f9) {
-      return false;
-    }
+    if (event is KeyUpEvent) return false;
     if (ModalRoute.of(context)?.isCurrent != true) return false;
-    final now = DateTime.now();
-    if (_lastF9PressTime != null &&
-        now.difference(_lastF9PressTime!) < const Duration(milliseconds: 500)) {
-      return true; // absorb rapid duplicate F9 keypresses (keyboard bounce/ghosting)
+    if (_handleCartShortcut(event, onCharge: _checkout)) return true;
+    if (event is! KeyDownEvent) return false;
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.f2 ||
+        (!_searchFocus.hasFocus &&
+            _searchSlashShortcut.accepts(event, HardwareKeyboard.instance))) {
+      _searchFocus.requestFocus();
+      _searchController.selection = TextSelection(
+        baseOffset: 0,
+        extentOffset: _searchController.text.length,
+      );
+      return true;
     }
-    _lastF9PressTime = now;
-    if (_isOpeningCheckout) return true;
-    if (!_register.active.isEmpty) _checkout();
+    if (key == LogicalKeyboardKey.f4) {
+      _selectView(grid: !_showGrid);
+      return true;
+    }
+    if (key == LogicalKeyboardKey.escape && _searchController.text.isNotEmpty) {
+      _clearSearch();
+      return true;
+    }
+    return false;
+  }
+
+  bool _handleCartShortcut(KeyEvent event, {required VoidCallback onCharge}) {
+    final keyboard = HardwareKeyboard.instance;
+    if (_newCartShortcut.accepts(event, keyboard)) {
+      if (event is KeyDownEvent) _register.addCart();
+      return true;
+    }
+    if (!_chargeShortcut.accepts(event, keyboard)) return false;
+    if (event is KeyDownEvent) _chargeFromShortcut(onCharge);
     return true;
+  }
+
+  void _chargeFromShortcut(VoidCallback onCharge) {
+    if (_isOpeningCheckout || _register.active.isEmpty) return;
+    final now = DateTime.now();
+    final lastPress = _lastChargeShortcutPressTime;
+    if (lastPress != null &&
+        now.difference(lastPress) < const Duration(milliseconds: 500)) {
+      return;
+    }
+    _lastChargeShortcutPressTime = now;
+    onCharge();
   }
 
   void _onConnectivityChanged() {
     // A link came back — try to drain any orders rung while offline.
-    if (_connectivity.isOnline) _sync.flushQueue();
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    setState(() {});
+    if (_connectivity.isOnline) {
+      _sync.flushQueue();
+      _refreshRegister();
+    }
+  }
+
+  Future<void> _refreshRegister() async {
+    await Future.wait([_refreshCatalog(), _refreshQuickPicker()]);
   }
 
   Future<void> _refreshCatalog() async {
+    if (_catalogLoading) return;
     setState(() {
       _catalogLoading = true;
       _catalogError = null;
@@ -139,46 +210,138 @@ class _RegisterScreenState extends State<RegisterScreen> {
       await _sync.refreshCatalog();
     } on GraphQLAppException catch (e) {
       // Offline is fine as long as the cache already holds the catalog.
-      if (_cache.isEmpty) _catalogError = e.message;
+      if (mounted && _cache.isEmpty) _catalogError = e.message;
     } finally {
-      if (mounted) setState(() => _catalogLoading = false);
+      if (mounted) {
+        setState(() {
+          _catalogLoading = false;
+          _results = _cache.searchVariants(_query);
+        });
+      }
     }
+  }
+
+  Future<void> _refreshQuickPicker() async {
+    if (_pickerLoading || !AppConfig.instance.hasApiUrl) return;
+    final cache = QuickPickerCache(
+      endpoint: AppConfig.instance.graphqlEndpoint,
+      posId: widget.session.posId,
+    );
+    setState(() {
+      _pickerLoading = true;
+      _pickerUnavailable = false;
+    });
+
+    try {
+      if (_pickerLayout == null) {
+        final saved = await cache.load();
+        if (!mounted) return;
+        if (saved != null) {
+          setState(() {
+            _pickerLayout = saved;
+            _pickerStale = true;
+          });
+        }
+      }
+
+      final data = await GraphQLService.instance.query(
+        Ops.posQuickPicker,
+        variables: {'posSessionId': widget.session.id},
+      );
+      final json = data['posQuickPicker'] as Map<String, dynamic>;
+      final layout = QuickPickerLayout.fromJson(json);
+      if (layout.posId != widget.session.posId) {
+        throw const FormatException(
+          'Quick Picker layout belongs to another register',
+        );
+      }
+      if (!mounted) return;
+      setState(() {
+        _pickerLayout = layout;
+        _pickerStale = false;
+        if (!layout.groups.any((group) => group.key == _selectedGroupKey)) {
+          _selectedGroupKey = null;
+        }
+      });
+      await cache.save(json);
+    } on GraphQLAppException catch (error) {
+      if (!mounted) return;
+      setState(() {
+        if (!error.isNetworkError) _pickerLayout = null;
+        _pickerStale = _pickerLayout != null;
+        _pickerUnavailable = _pickerLayout == null;
+      });
+    } on FormatException {
+      _markPickerUnavailable();
+    } on TypeError {
+      _markPickerUnavailable();
+    } finally {
+      if (mounted) setState(() => _pickerLoading = false);
+    }
+  }
+
+  void _markPickerUnavailable() {
+    if (!mounted) return;
+    setState(() {
+      _pickerStale = _pickerLayout != null;
+      _pickerUnavailable = _pickerLayout == null;
+    });
   }
 
   void _onSearchChanged(String text) {
     _debounce?.cancel();
-    _debounce = Timer(const Duration(milliseconds: 250), () {
-      setState(() => _query = text);
+    final active = text.trim().isNotEmpty;
+    if (!active) {
+      _applySearch('');
+      return;
+    }
+    setState(() => _searchActive = true);
+    _debounce = Timer(
+      const Duration(milliseconds: 180),
+      () => _applySearch(text),
+    );
+  }
+
+  void _applySearch(String text) {
+    setState(() {
+      _searchActive = text.trim().isNotEmpty;
+      _query = text;
+      _results = _cache.searchVariants(text);
     });
   }
 
-  /// Add a product to the cart, asking which variant if there is more than one.
-  Future<void> _pickProduct(Product product) async {
-    if (product.variants.isEmpty) return;
-    Variant? variant = product.variants.first;
-    if (product.variants.length > 1) {
-      variant = await showModalBottomSheet<Variant>(
-        context: context,
-        // Scroll-controlled so a long variant list gets most of the screen
-        // instead of overflowing the default half-height sheet.
-        isScrollControlled: true,
-        showDragHandle: true,
-        builder:
-            (_) => DraggableScrollableSheet(
-              expand: false,
-              initialChildSize: 0.7,
-              minChildSize: 0.4,
-              maxChildSize: 0.9,
-              builder:
-                  (_, controller) => _VariantPicker(
-                    product: product,
-                    scrollController: controller,
-                  ),
-            ),
-      );
-    }
-    if (variant != null) _register.active.add(product, variant);
+  void _clearSearch() {
+    _debounce?.cancel();
+    _searchController.clear();
+    _applySearch('');
   }
+
+  void _selectView({required bool grid}) {
+    if (grid) _clearSearch();
+    setState(() => _preferGrid = grid);
+  }
+
+  void _submitSearch(String input) {
+    final text = input.trim().toLowerCase();
+    if (text.isEmpty) return;
+    final results = _cache.searchVariants(text);
+    final exactSku = results.where(
+      (item) => item.variant.sku.toLowerCase() == text,
+    );
+    final exact =
+        exactSku.isNotEmpty
+            ? exactSku
+            : results.where(
+              (item) => item.variant.barcode?.toLowerCase() == text,
+            );
+    if (exact.length != 1) return;
+    _addVariant(exact.first);
+    _clearSearch();
+    _searchFocus.requestFocus();
+  }
+
+  void _addVariant(CatalogVariant item) =>
+      _register.active.add(item.product, item.variant);
 
   /// Close a cart tab. Empty carts close instantly; carts with items prompt
   /// first so a half-rung sale is not discarded by accident.
@@ -362,7 +525,8 @@ class _RegisterScreenState extends State<RegisterScreen> {
             IconButton(
               tooltip: tr('register.refreshCatalog'),
               icon: const Icon(Icons.sync),
-              onPressed: _catalogLoading ? null : _refreshCatalog,
+              onPressed:
+                  _catalogLoading || _pickerLoading ? null : _refreshRegister,
             ),
             IconButton(
               tooltip: tr('register.shiftOrders'),
@@ -418,68 +582,167 @@ class _RegisterScreenState extends State<RegisterScreen> {
         body: AnimatedBuilder(
           animation: _register,
           builder:
-              (context, _) => Row(
-                children: [
-                  _CartRail(
-                    register: _register,
-                    onRename: _renameCart,
-                    onClose: _closeCart,
-                  ),
-                  const VerticalDivider(width: 1),
-                  Expanded(flex: 3, child: _buildCatalog()),
-                  const VerticalDivider(width: 1),
-                  Expanded(flex: 2, child: _buildCart()),
-                ],
+              (context, _) => LayoutBuilder(
+                builder: (context, constraints) {
+                  final showCartPane = constraints.maxWidth >= 1100;
+                  return Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (showCartPane) ...[
+                        _buildCartRail(),
+                        const VerticalDivider(width: 1),
+                      ],
+                      Expanded(
+                        child: Column(
+                          children: [
+                            _buildToolbar(),
+                            if (_catalogLoading || _pickerLoading)
+                              const LinearProgressIndicator(),
+                            _buildOpenPriceActions(),
+                            Expanded(
+                              child:
+                                  _showGrid
+                                      ? _buildQuickPicker()
+                                      : _buildResults(),
+                            ),
+                            if (!showCartPane) _buildCartSummary(),
+                          ],
+                        ),
+                      ),
+                      if (showCartPane) ...[
+                        const VerticalDivider(width: 1),
+                        SizedBox(
+                          key: const ValueKey('register-cart-pane'),
+                          width: constraints.maxWidth / 3,
+                          child: _buildCartPane(),
+                        ),
+                      ],
+                    ],
+                  );
+                },
               ),
         ),
       ),
     );
   }
 
-  Widget _buildCatalog() {
-    return Column(
-      children: [
-        Padding(
-          padding: const EdgeInsets.all(12),
-          child: TextField(
-            controller: _searchController,
-            autofocus: true,
-            onChanged: _onSearchChanged,
-            decoration: InputDecoration(
-              prefixIcon: const Icon(Icons.search),
-              hintText: tr('register.searchHint'),
-              border: const OutlineInputBorder(),
-            ),
-          ),
+  Widget _buildToolbar() {
+    final search = TextField(
+      controller: _searchController,
+      focusNode: _searchFocus,
+      autofocus: MediaQuery.sizeOf(context).width >= 800,
+      onChanged: _onSearchChanged,
+      onSubmitted: _submitSearch,
+      textInputAction: TextInputAction.search,
+      decoration: InputDecoration(
+        prefixIcon: const Icon(Icons.search),
+        suffixIcon:
+            _searchActive
+                ? IconButton(
+                  tooltip: tr('register.clearSearch'),
+                  icon: const Icon(Icons.clear),
+                  onPressed: _clearSearch,
+                )
+                : null,
+        hintText: tr('register.searchHint'),
+        border: const OutlineInputBorder(),
+      ),
+    );
+    final toggle = SegmentedButton<bool>(
+      segments: [
+        ButtonSegment(
+          value: true,
+          label: Text(tr('register.gridView')),
+          icon: const Icon(Icons.grid_view_rounded),
         ),
-        if (_catalogLoading) const LinearProgressIndicator(),
-        _buildQuickTiles(),
-        Expanded(child: _buildResults()),
+        ButtonSegment(
+          value: false,
+          label: Text(tr('register.listView')),
+          icon: const Icon(Icons.view_list_rounded),
+        ),
       ],
+      selected: {_showGrid},
+      showSelectedIcon: false,
+      onSelectionChanged: (selection) => _selectView(grid: selection.single),
+    );
+    return Padding(
+      padding: const EdgeInsets.all(12),
+      child: LayoutBuilder(
+        builder:
+            (context, constraints) =>
+                constraints.maxWidth < 550
+                    ? Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [search, const SizedBox(height: 8), toggle],
+                    )
+                    : Row(
+                      children: [
+                        Expanded(child: search),
+                        const SizedBox(width: 12),
+                        toggle,
+                      ],
+                    ),
+      ),
     );
   }
 
-  /// Always-visible palette of open-price products (loose hardware sold by a
-  /// guessed lump). Tapping one prompts for the price, then adds a cart line.
-  Widget _buildQuickTiles() {
+  Widget _buildQuickPicker() {
+    final layout = _pickerLayout;
+    if (layout == null || !layout.hasItems) {
+      final message =
+          _pickerUnavailable
+              ? tr('register.quickPickerUnavailable')
+              : tr('register.quickPickerEmpty');
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child:
+              _pickerLoading && layout == null
+                  ? const CircularProgressIndicator()
+                  : Text(message, textAlign: TextAlign.center),
+        ),
+      );
+    }
+    final quantities = <String, int>{};
+    for (final line in _register.active.lines) {
+      quantities.update(
+        line.variant.id,
+        (qty) => qty + line.qty,
+        ifAbsent: () => line.qty,
+      );
+    }
+
+    return QuickPickerGrid(
+      groups: layout.groups,
+      selectedKey: _selectedGroupKey ?? layout.defaultGroupKey!,
+      onGroupSelected: (key) => setState(() => _selectedGroupKey = key),
+      findVariant: _cache.findVariant,
+      quantities: quantities,
+      usingSavedLayout: _pickerStale,
+      onAdd: _addVariant,
+    );
+  }
+
+  /// Open-price hardware keeps its own one-row palette and price prompt.
+  Widget _buildOpenPriceActions() {
     final items = _cache.openPriceProducts;
     if (items.isEmpty) return const SizedBox.shrink();
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-      child: Wrap(
-        spacing: 8,
-        runSpacing: 8,
-        children:
-            items
-                .map(
-                  (p) => ActionChip(
-                    avatar: const Icon(Icons.add, size: 18),
-                    label: Text(p.name),
-                    onPressed: () => _pickOpenPrice(p),
-                  ),
-                )
-                .toList(),
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+        child: Row(
+          spacing: 8,
+          children: [
+            for (final product in items)
+              ActionChip(
+                avatar: const Icon(Icons.add, size: 18),
+                label: Text(product.name),
+                onPressed: () => _pickOpenPrice(product),
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -530,43 +793,133 @@ class _RegisterScreenState extends State<RegisterScreen> {
     if (_catalogError != null) {
       return ErrorRetry(message: _catalogError!, onRetry: _refreshCatalog);
     }
-    final results = _cache.search(_query);
-    if (results.isEmpty) {
+    if (_searchActive && _query != _searchController.text) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (_results.isEmpty) {
       return Center(child: Text(tr('register.noMatchingProducts')));
     }
     return ListView.separated(
-      itemCount: results.length,
-      separatorBuilder: (_, __) => const Divider(height: 1),
+      key: PageStorageKey('register-variant-list:$_query'),
+      itemCount: _results.length,
+      separatorBuilder: (_, _) => const Divider(height: 1),
       itemBuilder: (context, i) {
-        final product = results[i];
-        final first = product.variants.isEmpty ? null : product.variants.first;
-        final priceLabel =
-            product.variants.length == 1 && first != null
-                ? Money.format(first.priceMinor)
-                : tr('register.variantsCount', {
-                  'count': product.variants.length,
-                });
+        final item = _results[i];
+        final product = item.product;
+        final variant = item.variant;
+        final label = variant.label;
         return ListTile(
-          title: Text(product.name),
+          key: ValueKey(variant.id),
+          title: Text(
+            label == null || label.isEmpty
+                ? product.name
+                : '${product.name} · $label',
+          ),
           subtitle: Text(
-            first?.sku ?? '',
-            style: const TextStyle(
-              fontSize: 12,
-              color: Colors.grey,
-              fontFamily: 'monospace',
-            ),
+            variant.sku,
+            style: const TextStyle(fontSize: 12, fontFamily: 'monospace'),
           ),
           trailing: Text(
-            priceLabel,
+            Money.format(variant.priceMinor),
             style: const TextStyle(fontWeight: FontWeight.bold),
           ),
-          onTap: () => _pickProduct(product),
+          onTap: () => _addVariant(item),
         );
       },
     );
   }
 
-  Widget _buildCart() {
+  Widget _buildCartSummary() {
+    final cart = _register.active;
+    final count = cart.lines.fold<int>(0, (count, line) => count + line.qty);
+    return Material(
+      color: Theme.of(context).colorScheme.surfaceContainer,
+      child: SafeArea(
+        top: false,
+        minimum: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        child: Row(
+          children: [
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: _openCartSheet,
+                icon: const Icon(Icons.shopping_cart_outlined),
+                label: Text(
+                  tr('register.openCart', {
+                    'count': count,
+                    'total': Money.format(cart.totalMinor),
+                  }),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            FilledButton(
+              onPressed: cart.isEmpty ? null : _checkout,
+              child: Text(_chargeButtonLabel),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openCartSheet() => showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    showDragHandle: true,
+    builder: (sheetContext) {
+      void closeAndRun(VoidCallback action) {
+        Navigator.of(sheetContext).pop();
+        action();
+      }
+
+      void charge() => closeAndRun(_checkout);
+
+      return FractionallySizedBox(
+        heightFactor: 0.85,
+        child: SafeArea(
+          top: false,
+          child: Focus(
+            autofocus: true,
+            skipTraversal: true,
+            onKeyEvent:
+                (_, event) =>
+                    _handleCartShortcut(event, onCharge: charge)
+                        ? KeyEventResult.handled
+                        : KeyEventResult.ignored,
+            child: AnimatedBuilder(
+              animation: _register,
+              builder:
+                  (context, _) => Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _buildCartRail(),
+                      const VerticalDivider(width: 1),
+                      Expanded(
+                        child: _buildCartPane(
+                          onCharge: charge,
+                          onReturn: () => closeAndRun(_startReturnFromCart),
+                        ),
+                      ),
+                    ],
+                  ),
+            ),
+          ),
+        ),
+      );
+    },
+  );
+
+  Widget _buildCartRail() => _CartRail(
+    key: const ValueKey('register-cart-rail'),
+    register: _register,
+    onRename: _renameCart,
+    onClose: _closeCart,
+  );
+
+  Widget _buildCartPane({VoidCallback? onCharge, VoidCallback? onReturn}) {
     // The body's AnimatedBuilder on _register (which forwards every cart's
     // notifications) drives rebuilds, so no inner listener is needed here.
     final cart = _register.active;
@@ -589,12 +942,14 @@ class _RegisterScreenState extends State<RegisterScreen> {
           child: Row(
             children: [
               Text(tr('register.total'), style: const TextStyle(fontSize: 18)),
-              const Spacer(),
-              Text(
-                Money.format(cart.totalMinor),
-                style: const TextStyle(
-                  fontSize: 22,
-                  fontWeight: FontWeight.bold,
+              Expanded(
+                child: Text(
+                  Money.format(cart.totalMinor),
+                  textAlign: TextAlign.end,
+                  style: const TextStyle(
+                    fontSize: 22,
+                    fontWeight: FontWeight.bold,
+                  ),
                 ),
               ),
               IconButton(
@@ -611,8 +966,8 @@ class _RegisterScreenState extends State<RegisterScreen> {
             width: double.infinity,
             child: FilledButton.icon(
               icon: const Icon(Icons.payments),
-              label: Text(tr('register.charge')),
-              onPressed: cart.isEmpty ? null : _checkout,
+              label: Text(_chargeButtonLabel),
+              onPressed: cart.isEmpty ? null : onCharge ?? _checkout,
             ),
           ),
         ),
@@ -623,7 +978,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
             child: OutlinedButton.icon(
               icon: const Icon(Icons.assignment_return),
               label: Text(tr('register.return')),
-              onPressed: cart.isEmpty ? null : _startReturnFromCart,
+              onPressed: cart.isEmpty ? null : onReturn ?? _startReturnFromCart,
             ),
           ),
         ),
@@ -660,8 +1015,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
       if (outcome == null) return; // cancelled
       // A completed sale, not a discard: close the tab silently (no confirm).
       _register.closeCart(_register.activeIndex);
-      _searchController.clear();
-      setState(() => _query = '');
+      _clearSearch();
       if (outcome.result.status == SubmitStatus.confirmed) {
         final sale = _CompletedSale(
           displayNumber: outcome.result.displayNumber,
@@ -902,6 +1256,7 @@ class _StatusBar extends StatelessWidget {
 /// new cart; long-press a tab for Rename / Close.
 class _CartRail extends StatelessWidget {
   const _CartRail({
+    super.key,
     required this.register,
     required this.onRename,
     required this.onClose,
@@ -924,10 +1279,20 @@ class _CartRail extends StatelessWidget {
         itemCount: register.count + 1,
         itemBuilder: (context, i) {
           if (i == register.count) {
-            return IconButton(
-              tooltip: tr('register.newCart'),
-              icon: const Icon(Icons.add),
-              onPressed: register.addCart,
+            final shortcutLabel = 'Ctrl+${_newCartShortcut.trigger.keyLabel}';
+            return Tooltip(
+              message: '${tr('register.newCart')} ($shortcutLabel)',
+              child: TextButton.icon(
+                onPressed: register.addCart,
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                ),
+                icon: const Icon(Icons.add, size: 20),
+                label: Text(
+                  shortcutLabel,
+                  style: Theme.of(context).textTheme.labelSmall,
+                ),
+              ),
             );
           }
           final cart = register.carts[i];
@@ -1026,9 +1391,11 @@ class _CartLineTile extends StatelessWidget {
                 Icon(Icons.edit, size: 12, color: Theme.of(context).hintColor),
                 const SizedBox(width: 4),
               ],
-              Text(
-                '${Money.format(line.unitPriceMinor)} ${tr('register.each')}'
-                '${line.discountMinor > 0 ? '  −${Money.format(line.discountMinor)}' : ''}',
+              Expanded(
+                child: Text(
+                  '${Money.format(line.unitPriceMinor)} ${tr('register.each')}'
+                  '${line.discountMinor > 0 ? '  −${Money.format(line.discountMinor)}' : ''}',
+                ),
               ),
             ],
           ),
@@ -1045,27 +1412,25 @@ class _CartLineTile extends StatelessWidget {
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
-        ],
-      ),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          IconButton(
-            icon: const Icon(Icons.remove_circle_outline),
-            onPressed: () => cart.setQty(line, line.qty - 1),
-          ),
-          Text('${line.qty}'),
-          IconButton(
-            icon: const Icon(Icons.add_circle_outline),
-            onPressed: () => cart.setQty(line, line.qty + 1),
-          ),
-          SizedBox(
-            width: 80,
-            child: Text(
-              Money.format(line.lineTotalMinor),
-              textAlign: TextAlign.right,
-              style: const TextStyle(fontWeight: FontWeight.bold),
-            ),
+          Row(
+            children: [
+              IconButton(
+                icon: const Icon(Icons.remove_circle_outline),
+                onPressed: () => cart.setQty(line, line.qty - 1),
+              ),
+              Text('${line.qty}'),
+              IconButton(
+                icon: const Icon(Icons.add_circle_outline),
+                onPressed: () => cart.setQty(line, line.qty + 1),
+              ),
+              Expanded(
+                child: Text(
+                  Money.format(line.lineTotalMinor),
+                  textAlign: TextAlign.right,
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+              ),
+            ],
           ),
         ],
       ),
@@ -1215,106 +1580,6 @@ class _CartLineTile extends StatelessWidget {
 
 /// Bottom sheet for choosing which variant of a multi-variant product.
 /// Searchable and scrollable, so products with dozens of variants don't
-/// overflow the sheet: type to filter by label, SKU or barcode.
-class _VariantPicker extends StatefulWidget {
-  const _VariantPicker({required this.product, required this.scrollController});
-
-  final Product product;
-  final ScrollController scrollController;
-
-  @override
-  State<_VariantPicker> createState() => _VariantPickerState();
-}
-
-class _VariantPickerState extends State<_VariantPicker> {
-  final _searchController = TextEditingController();
-  String _query = '';
-
-  @override
-  void dispose() {
-    _searchController.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final terms =
-        _query.toLowerCase().split(RegExp(r'\s+'))
-          ..removeWhere((t) => t.isEmpty);
-    final variants =
-        terms.isEmpty
-            ? widget.product.variants
-            : widget.product.variants.where((v) {
-              final haystack =
-                  '${v.label ?? ''} ${v.sku} ${v.barcode ?? ''}'
-                      .toLowerCase();
-              return terms.every(haystack.contains);
-            }).toList();
-    return SafeArea(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
-            child: Text(
-              widget.product.name,
-              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-            ),
-          ),
-          // Only worth searching when the list is long enough to overflow.
-          if (widget.product.variants.length > 5)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-              child: TextField(
-                controller: _searchController,
-                autofocus: false,
-                onChanged: (text) => setState(() => _query = text),
-                decoration: InputDecoration(
-                  prefixIcon: const Icon(Icons.search),
-                  hintText: tr('register.searchVariantsHint'),
-                  border: const OutlineInputBorder(),
-                  isDense: true,
-                ),
-              ),
-            ),
-          Flexible(
-            child:
-                variants.isEmpty
-                    ? Center(
-                      child: Padding(
-                        padding: const EdgeInsets.all(24),
-                        child: Text(tr('register.noMatchingVariants')),
-                      ),
-                    )
-                    : ListView.separated(
-                      controller: widget.scrollController,
-                      shrinkWrap: true,
-                      itemCount: variants.length,
-                      separatorBuilder: (_, __) => const Divider(height: 1),
-                      itemBuilder: (context, i) {
-                        final v = variants[i];
-                        return ListTile(
-                          title: Text(v.label ?? v.sku),
-                          subtitle: Text(
-                            v.sku,
-                            style: const TextStyle(
-                              fontSize: 12,
-                              color: Colors.grey,
-                              fontFamily: 'monospace',
-                            ),
-                          ),
-                          trailing: Text(Money.format(v.priceMinor)),
-                          onTap: () => Navigator.pop(context, v),
-                        );
-                      },
-                    ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
 /// A read-only breakdown of the active cart: each line's revenue, cost and
 /// margin, plus the cart-wide totals at the foot. Opened from the Total row.
 class _CartDetailSheet extends StatelessWidget {

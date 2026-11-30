@@ -65,6 +65,8 @@ export const rfqItems = mysqlTable(
     requisitionItemId: ulidRef().references(() => purchaseRequisitionItems.id, {
       onDelete: "set null",
     }),
+    // Reorder scans replace open suggestions, so keep their source ID as provenance.
+    reorderSuggestionId: ulidRef(),
     variantId: ulidRef().references(() => productVariants.id, {
       onDelete: "set null",
     }),

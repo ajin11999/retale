@@ -158,20 +158,6 @@
     }
   `);
 
-  const ConfirmCatalogImport = graphql(`
-    mutation ConsoleConfirmCatalogImport(
-      $importId: ID!
-      $vendorId: ID!
-      $rows: [CatalogImportRowInput!]!
-    ) {
-      confirmCatalogImport(importId: $importId, vendorId: $vendorId, rows: $rows) {
-        created
-        updated
-        skipped
-      }
-    }
-  `);
-
   let { data }: { data: PageData } = $props();
   const VendorCatalog = $derived(data.VendorCatalog);
   const vendor = $derived($VendorCatalog.data?.vendor);
@@ -183,7 +169,6 @@
   const viewer = $derived(page.data.user as Viewer | undefined);
   const has = (key: string) => !!viewer && viewer.permissions.includes(key);
   const canManage = $derived(has("vendor.catalog.manage"));
-  const canImport = $derived(has("vendor.catalog.import"));
 
   // Lazy items load — once, for permitted viewers. Failures land in
   // $CatalogItems.errors and render as an honest message (never "not found").
@@ -353,80 +338,6 @@
     if (ok) await refetch();
   }
 
-  // ---- File import → preview → confirm --------------------------------------
-  interface PreviewRow {
-    key: string;
-    vendorCode: string;
-    name: string;
-    unitText: string;
-    priceMinor: number | null;
-    moq: number | null;
-    note: string;
-    matchedItemId: string | null;
-    matchedName: string | null;
-    oldPriceMinor: number | null;
-    action: "update" | "create";
-    accepted: boolean;
-  }
-  let uploading = $state(false);
-  let previewImportId = $state<string | null>(null);
-  let previewSource = $state("");
-  let preview = $state<PreviewRow[]>([]);
-  const previewAccepted = $derived(preview.filter((r) => r.accepted));
-
-  async function uploadFile(ev: Event) {
-    const input = ev.target as HTMLInputElement;
-    const file = input.files?.[0];
-    input.value = "";
-    if (!file || !vendor) return;
-    uploading = true;
-    feedback = null;
-    try {
-      const body = new FormData();
-      body.append("file", file, file.name);
-      const res = await fetch(`./import`, { method: "POST", body });
-      const payload = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(payload?.message ?? payload?.error ?? `Upload failed (${res.status})`);
-      previewImportId = payload.importId;
-      previewSource = payload.source ?? "";
-      // Updates are pre-accepted (price proposals); new rows need explicit
-      // accept per the re-import rule.
-      preview = (payload.rows ?? []).map((r: PreviewRow) => ({
-        ...r,
-        accepted: r.action === "update",
-      }));
-    } catch (e) {
-      feedback = { ok: false, text: e instanceof Error ? e.message : String(e) };
-    } finally {
-      uploading = false;
-    }
-  }
-
-  async function confirmImport() {
-    if (!vendor || !previewImportId) return;
-    const rows = previewAccepted.map((r) => ({
-      vendorCode: r.vendorCode,
-      name: r.name,
-      unitText: r.unitText || null,
-      priceMinor: r.priceMinor,
-      moq: r.moq,
-      note: r.note || null,
-      matchedItemId: r.action === "update" ? r.matchedItemId : null,
-    }));
-    const ok = await run("Import", () =>
-      ConfirmCatalogImport.mutate({
-        importId: previewImportId!,
-        vendorId: vendor.id,
-        rows,
-      }),
-    );
-    if (ok) {
-      preview = [];
-      previewImportId = null;
-      await refetch();
-    }
-  }
-
   const fmtMoney = (n: number) => formatMoney(n);
   const fmtDate = (s: string | null) => (s ? new Date(s).toLocaleDateString("id-ID") : "—");
 </script>
@@ -467,20 +378,6 @@
         </p>
       </div>
       <div class="flex items-center gap-2">
-        {#if canManage && canImport}
-          <label class="inline-flex cursor-pointer items-center">
-            <span class="rounded-md border px-3 py-1.5 text-sm font-medium hover:bg-muted">
-              {uploading ? t("vendorCatalog.uploading") : t("vendorCatalog.importFile")}
-            </span>
-            <input
-              type="file"
-              class="hidden"
-              accept=".csv,.txt,.xlsx,.xls,.pdf,.jpg,.jpeg,.png,.webp"
-              disabled={uploading}
-              onchange={uploadFile}
-            />
-          </label>
-        {/if}
         {#if canManage}
           <Button size="sm" onclick={openAdd}>{t("vendorCatalog.addItem")}</Button>
         {/if}
@@ -656,62 +553,6 @@
       </section>
     {/if}
 
-    <!-- Import preview -->
-    {#if preview.length > 0}
-      <section class="space-y-3 rounded-lg border bg-card p-5">
-        <h2 class="text-sm font-semibold">
-          {t("vendorCatalog.previewTitle", { source: previewSource, count: String(previewAccepted.length) })}
-        </h2>
-        <div class="max-h-96 overflow-y-auto">
-          <table class="w-full text-sm">
-            <thead>
-              <tr class="border-b text-left text-muted-foreground">
-                <th class="px-2 py-1"></th>
-                <th class="px-2 py-1"></th>
-                <th class="px-2 py-1">{t("common.name")}</th>
-                <th class="px-2 py-1 text-right">{t("vendorCatalog.price")}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {#each preview as r (r.key)}
-                <tr class="border-b last:border-0">
-                  <td class="px-2 py-1">
-                    <input type="checkbox" bind:checked={r.accepted} />
-                  </td>
-                  <td class="px-2 py-1">
-                    <Badge class={r.action === "update" ? "bg-sky-100 text-sky-800" : "bg-emerald-100 text-emerald-700"}>
-                      {r.action === "update" ? t("vendorCatalog.update") : t("vendorCatalog.new")}
-                    </Badge>
-                  </td>
-                  <td class="px-2 py-1">
-                    <span class="font-mono text-xs text-muted-foreground">{r.vendorCode}</span>
-                    {r.name}
-                    {#if r.action === "update"}
-                      <p class="text-xs text-muted-foreground">→ {r.matchedName}</p>
-                    {/if}
-                  </td>
-                  <td class="px-2 py-1 text-right">
-                    {#if r.action === "update" && r.oldPriceMinor != null}
-                      <span class="text-muted-foreground line-through">{fmtMoney(r.oldPriceMinor)}</span>
-                      →
-                    {/if}
-                    {r.priceMinor != null ? fmtMoney(r.priceMinor) : t("vendorCatalog.noPrice")}
-                  </td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        </div>
-        <div class="flex gap-2">
-          <Button size="sm" disabled={busy || previewAccepted.length === 0} onclick={confirmImport}>
-            {t("vendorCatalog.confirmImport")}
-          </Button>
-          <Button size="sm" variant="outline" onclick={() => { preview = []; previewImportId = null; }}>
-            {t("common.cancel")}
-          </Button>
-        </div>
-      </section>
-    {/if}
     {/if}
   {/if}
 </div>

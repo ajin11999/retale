@@ -13,6 +13,7 @@ import {
   mysqlTable,
   text,
   timestamp,
+  unique,
   varchar,
 } from "drizzle-orm/mysql-core";
 import { addresses } from "./addresses.ts";
@@ -64,6 +65,10 @@ export const vendors = mysqlTable(
   {
     id: ulidPk(),
     name: varchar({ length: 300 }).notNull(),
+    // Official / printed invoice legal name (e.g. "PT. Nugraha Siti Kumala" for
+    // "PT. NSK"). Used alongside vendor_aliases to match supplier invoices
+    // without renaming the short display name.
+    legalName: varchar({ length: 300 }),
     // Supplier (goods) vs expedition (courier/freight). Drives the freight
     // courier picker and the vendors-list filter; AP works the same for both.
     kind: mysqlEnum(VENDOR_KINDS).notNull().default("supplier"),
@@ -146,6 +151,38 @@ export const vendorLedger = mysqlTable(
 
 export const vendorsRelations = relations(vendors, ({ many }) => ({
   ledger: many(vendorLedger),
+  aliases: many(vendorAliases),
+}));
+
+/**
+ * Alternate names a vendor prints on invoices (e.g. "PT. Nugraha Siti Kumala"
+ * for "PT. NSK"). Checked during invoice repricing preview so supplier name
+ * variations resolve without renaming the master record.
+ */
+export const vendorAliases = mysqlTable(
+  "vendor_aliases",
+  {
+    id: ulidPk(),
+    vendorId: ulidRef()
+      .notNull()
+      .references(() => vendors.id, { onDelete: "cascade" }),
+    name: varchar({ length: 300 }).notNull(),
+    createdAt: timestamp()
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+  (t) => [
+    unique("vendor_aliases_vendor_name_unique").on(t.vendorId, t.name),
+    index("vendor_aliases_vendor_id_idx").on(t.vendorId),
+    index("vendor_aliases_name_idx").on(t.name),
+  ],
+);
+
+export const vendorAliasesRelations = relations(vendorAliases, ({ one }) => ({
+  vendor: one(vendors, {
+    fields: [vendorAliases.vendorId],
+    references: [vendors.id],
+  }),
 }));
 
 export const vendorLedgerRelations = relations(vendorLedger, ({ one }) => ({

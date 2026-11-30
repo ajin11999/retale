@@ -7,6 +7,7 @@ import { relations, sql } from "drizzle-orm";
 import {
   boolean,
   index,
+  int,
   json,
   mysqlTable,
   text,
@@ -34,6 +35,7 @@ export const pointsOfSale = mysqlTable(
     code: varchar({ length: 16 }).notNull().unique(),
     name: varchar({ length: 200 }).notNull(),
     notes: text(),
+    quickPickRevision: int().notNull().default(0),
     archivedAt: timestamp(),
     createdByUserId: ulidRef().references(() => users.id),
     ...timestamps,

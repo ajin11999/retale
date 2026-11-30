@@ -7,7 +7,8 @@ import { GraphQLError } from "graphql";
 import { requirePermission } from "../lib/authz.ts";
 import type { GraphQLContext } from "../lib/context.ts";
 import { db } from "../lib/db.ts";
-import { transitRateByPurchaseItem } from "../services/delivery-service.ts";
+import { DeliveryError, transitRateByPurchaseItem } from "../services/delivery-service.ts";
+import * as locations from "../services/location-service.ts";
 import { buildPurchaseSendDraft } from "../services/purchase-message-service.ts";
 import * as purchases from "../services/purchase-service.ts";
 import { stagedQtyByPurchase } from "../services/receiving-service.ts";
@@ -20,6 +21,7 @@ export const typeDefs = /* GraphQL */ `
 
   type Purchase {
     id: ID!
+    rfqId: ID
     vendorId: ID
     vendor: Vendor
     "Vendor name at create time; free-text for ad-hoc (vendorId null) purchases."
@@ -115,6 +117,159 @@ export const typeDefs = /* GraphQL */ `
     unitCostMinor: Float!
   }
 
+  input PurchaseRepriceLineInput {
+    itemId: ID!
+    qty: Float
+    unitCostMinor: Float!
+    taxPct: Int
+  }
+
+  input PurchaseRepriceCostInput {
+    description: String!
+    costMinor: Float!
+    vendorId: ID
+    parentIndex: Int
+  }
+
+  type PurchaseRepriceLineDiff {
+    itemId: ID!
+    description: String
+    variantId: ID
+    oldQty: Float!
+    newQty: Float!
+    oldUnitCostMinor: Float!
+    newUnitCostMinor: Float!
+    unitCostDeltaMinor: Float!
+    oldLineTotalMinor: Float!
+    newLineTotalMinor: Float!
+    lineTotalDeltaMinor: Float!
+    oldLandedUnitCostMinor: Float!
+    newLandedUnitCostMinor: Float!
+    landedUnitCostDeltaMinor: Float!
+    oldLandedCostMinor: Float!
+    newLandedCostMinor: Float!
+    landedCostDeltaMinor: Float!
+  }
+
+  type PurchaseRepriceResult {
+    purchase: Purchase!
+    reason: String!
+    oldTotalMinor: Float!
+    newTotalMinor: Float!
+    totalDeltaMinor: Float!
+    oldFreightMinor: Float!
+    newFreightMinor: Float!
+    freightDeltaMinor: Float!
+    lines: [PurchaseRepriceLineDiff!]!
+    lineDiffs: [PurchaseRepriceLineDiff!]!
+    deliveryId: ID
+    supersededDeliveryIds: [ID!]!
+  }
+
+  type PurchaseReceiptPreviewLine {
+    itemId: ID!
+    purchaseItem: PurchaseItem!
+    variantId: ID
+    description: String
+    qtyOrdered: Float!
+    qtyDelivered: Float!
+    plannedQty: Float!
+    unitCostMinor: Float!
+    baseCostMinor: Float!
+    freightMinor: Float!
+    transitFreightMinor: Float!
+    landedCostMinor: Float!
+    landedUnitCostMinor: Float!
+    isStock: Boolean!
+  }
+
+  type PurchaseReceiptPreview {
+    purchaseId: ID!
+    deliveryId: ID
+    targetLocationId: ID
+    targetLocation: Location
+    totalBaseCostMinor: Float!
+    totalFreightMinor: Float!
+    totalLandedCostMinor: Float!
+    lines: [PurchaseReceiptPreviewLine!]!
+    unmappedLines: [PurchaseItem!]!
+    zeroCostLines: [PurchaseItem!]!
+    canCommit: Boolean!
+  }
+
+  input InvoiceLineInput {
+    vendorCode: String!
+    qty: Float!
+    unitCostMinor: Float!
+    taxPct: Int
+    lineTotalMinor: Float
+  }
+
+  input InvoiceInput {
+    number: String!
+    date: String!
+    vendorName: String!
+    freightMinor: Float
+    totalMinor: Float
+    lines: [InvoiceLineInput!]!
+  }
+
+  type InvoiceMatchedLine {
+    invoiceLineIndex: Int!
+    vendorCode: String!
+    itemId: ID!
+    purchaseItem: PurchaseItem!
+    matchedVia: String!
+    oldQty: Float!
+    newQty: Float!
+    qtyDiff: Float!
+    oldUnitCostMinor: Float!
+    newUnitCostMinor: Float!
+    unitCostDiffMinor: Float!
+    taxPct: Int
+    oldLineTotalMinor: Float!
+    recomputedLineTotalMinor: Float!
+    printedLineTotalMinor: Float!
+    lineRoundingDeltaMinor: Float!
+  }
+
+  type InvoiceUnmatchedLine {
+    invoiceLineIndex: Int!
+    vendorCode: String!
+    qty: Float!
+    unitCostMinor: Float!
+    lineTotalMinor: Float!
+    reason: String!
+  }
+
+  type InvoiceAmbiguousLine {
+    invoiceLineIndex: Int!
+    vendorCode: String!
+    qty: Float!
+    unitCostMinor: Float!
+    candidateItemIds: [ID!]!
+    candidateItems: [PurchaseItem!]!
+  }
+
+  type InvoiceRepricePreview {
+    purchaseId: ID!
+    invoiceNumber: String!
+    invoiceDate: String!
+    invoiceVendorName: String!
+    vendorMatched: Boolean!
+    vendorMatchVia: String
+    vendorWarning: String
+    matchedLines: [InvoiceMatchedLine!]!
+    unmatchedLines: [InvoiceUnmatchedLine!]!
+    ambiguousLines: [InvoiceAmbiguousLine!]!
+    oldTotalMinor: Float!
+    recomputedTotalMinor: Float!
+    invoiceTotalMinor: Float!
+    roundingDeltaMinor: Float!
+    freightMinor: Float!
+    canApply: Boolean!
+  }
+
   extend type Query {
     purchases(
       status: PurchaseStatus
@@ -130,6 +285,10 @@ export const typeDefs = /* GraphQL */ `
     ): PurchaseSendDraft!
     "Latest unit cost per variant across this vendor's non-cancelled purchases — for prefilling new PO lines."
     vendorLastCosts(vendorId: ID!, excludePurchaseId: ID): [VendorLastCost!]!
+    "Preview what receiving a PO will do: per-line planned qty, target location, landed cost after freight, plus unmappedLines and zeroCostLines."
+    purchaseReceiptPreview(purchaseId: ID!): PurchaseReceiptPreview!
+    "Match a supplier invoice against a PO and preview qty/cost diffs and rounding deltas."
+    previewInvoiceReprice(purchaseId: ID!, invoice: InvoiceInput!): InvoiceRepricePreview!
   }
 
   "One line for the bulk-add picker (reorder suggestions / by-stock)."
@@ -251,12 +410,32 @@ export const typeDefs = /* GraphQL */ `
       amountMinor: Float
       note: String
     ): Purchase!
+    "Reprice an unreceived or already-received PO in one transaction, reversing and recreating live deliveries if received."
+    repricePurchase(
+      purchaseId: ID!
+      lines: [PurchaseRepriceLineInput!]!
+      costNodes: [PurchaseRepriceCostInput!]
+      reason: String!
+      expectedTotalMinor: Float
+    ): PurchaseRepriceResult!
+    "Match a supplier invoice against a PO and preview qty/cost diffs and rounding deltas."
+    previewInvoiceReprice(
+      purchaseId: ID!
+      invoice: InvoiceInput!
+    ): InvoiceRepricePreview!
+    "Apply a matched supplier invoice reprice to a PO through repricePurchase."
+    applyInvoiceReprice(
+      purchaseId: ID!
+      invoiceId: ID
+      invoice: InvoiceInput!
+      reason: String!
+    ): PurchaseRepriceResult!
   }
 `;
 
-/** Map a PurchaseError to a GraphQLError; rethrow anything unexpected. */
+/** Map a PurchaseError / DeliveryError to a GraphQLError; rethrow anything unexpected. */
 function asGraphQLError(e: unknown): never {
-  if (e instanceof purchases.PurchaseError) {
+  if (e instanceof purchases.PurchaseError || e instanceof DeliveryError) {
     throw new GraphQLError(e.message, { extensions: { code: e.code } });
   }
   throw e;
@@ -313,6 +492,10 @@ export const resolvers = {
   PurchaseSend: {
     createdAt: (s: { createdAt: Date | string }) => iso(s.createdAt),
     sentAt: (s: { sentAt: Date | string | null }) => iso(s.sentAt),
+  },
+  PurchaseReceiptPreview: {
+    targetLocation: (p: { targetLocationId: string | null }) =>
+      p.targetLocationId ? locations.getLocation(p.targetLocationId) : null,
   },
 
   Query: {
@@ -372,6 +555,30 @@ export const resolvers = {
       return purchases.lastVendorCosts(args.vendorId, {
         excludePurchaseId: args.excludePurchaseId ?? null,
       });
+    },
+    purchaseReceiptPreview: async (
+      _: unknown,
+      args: { purchaseId: string },
+      ctx: GraphQLContext,
+    ) => {
+      await requirePermission(ctx, "purchase.edit");
+      try {
+        return await purchases.purchaseReceiptPreview(args.purchaseId);
+      } catch (e) {
+        asGraphQLError(e);
+      }
+    },
+    previewInvoiceReprice: async (
+      _: unknown,
+      args: { purchaseId: string; invoice: purchases.InvoiceInput },
+      ctx: GraphQLContext,
+    ) => {
+      await requirePermission(ctx, "purchase.edit");
+      try {
+        return await purchases.previewInvoiceReprice(args.purchaseId, args.invoice);
+      } catch (e) {
+        asGraphQLError(e);
+      }
     },
   },
 
@@ -641,6 +848,68 @@ export const resolvers = {
           amountMinor: args.amountMinor ?? null,
           note: args.note ?? null,
           createdByUserId: viewer.userId,
+        });
+      } catch (e) {
+        asGraphQLError(e);
+      }
+    },
+    repricePurchase: async (
+      _: unknown,
+      args: {
+        purchaseId: string;
+        lines: purchases.PurchaseRepriceLineInput[];
+        costNodes?: purchases.PurchaseRepriceCostInput[] | null;
+        reason: string;
+        expectedTotalMinor?: number | null;
+      },
+      ctx: GraphQLContext,
+    ) => {
+      const viewer = await requirePermission(ctx, "purchase.edit");
+      await requirePermission(ctx, "stock.adjust");
+      try {
+        return await purchases.repricePurchase({
+          purchaseId: args.purchaseId,
+          lines: args.lines,
+          costNodes: args.costNodes ?? null,
+          reason: args.reason,
+          expectedTotalMinor: args.expectedTotalMinor ?? null,
+          userId: viewer.userId,
+        });
+      } catch (e) {
+        asGraphQLError(e);
+      }
+    },
+    previewInvoiceReprice: async (
+      _: unknown,
+      args: { purchaseId: string; invoice: purchases.InvoiceInput },
+      ctx: GraphQLContext,
+    ) => {
+      await requirePermission(ctx, "purchase.edit");
+      try {
+        return await purchases.previewInvoiceReprice(args.purchaseId, args.invoice);
+      } catch (e) {
+        asGraphQLError(e);
+      }
+    },
+    applyInvoiceReprice: async (
+      _: unknown,
+      args: {
+        purchaseId: string;
+        invoiceId?: string | null;
+        invoice: purchases.InvoiceInput;
+        reason: string;
+      },
+      ctx: GraphQLContext,
+    ) => {
+      const viewer = await requirePermission(ctx, "purchase.edit");
+      await requirePermission(ctx, "stock.adjust");
+      try {
+        return await purchases.applyInvoiceReprice({
+          purchaseId: args.purchaseId,
+          invoiceId: args.invoiceId ?? null,
+          invoice: args.invoice,
+          reason: args.reason,
+          userId: viewer.userId,
         });
       } catch (e) {
         asGraphQLError(e);

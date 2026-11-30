@@ -9,6 +9,7 @@ import { GraphQLError } from "graphql";
 import { requirePermission } from "../lib/authz.ts";
 import type { GraphQLContext } from "../lib/context.ts";
 import { DeliveryError } from "../services/delivery-service.ts";
+import { PurchaseError } from "../services/purchase-service.ts";
 import * as receiving from "../services/receiving-service.ts";
 
 export const typeDefs = /* GraphQL */ `
@@ -55,13 +56,21 @@ export const typeDefs = /* GraphQL */ `
       qty: Float!
     ): PurchaseDelivery!
     "Commit the check: draft → delivered, receiving stock via the delivery commit."
-    commitReceivingCheck(deliveryId: ID!): PurchaseDelivery!
+    commitReceivingCheck(
+      deliveryId: ID!
+      acknowledgeUnmapped: Boolean
+      acknowledgeZeroCost: Boolean
+    ): PurchaseDelivery!
   }
 `;
 
-/** Map a Receiving / Delivery error to a GraphQLError; rethrow anything else. */
+/** Map a Receiving / Delivery / Purchase error to a GraphQLError; rethrow anything else. */
 function asGraphQLError(e: unknown): never {
-  if (e instanceof receiving.ReceivingError || e instanceof DeliveryError) {
+  if (
+    e instanceof receiving.ReceivingError ||
+    e instanceof DeliveryError ||
+    e instanceof PurchaseError
+  ) {
     throw new GraphQLError(e.message, { extensions: { code: e.code } });
   }
   throw e;
@@ -134,12 +143,19 @@ export const resolvers = {
     },
     commitReceivingCheck: async (
       _: unknown,
-      args: { deliveryId: string },
+      args: {
+        deliveryId: string;
+        acknowledgeUnmapped?: boolean | null;
+        acknowledgeZeroCost?: boolean | null;
+      },
       ctx: GraphQLContext,
     ) => {
       const viewer = await requirePermission(ctx, "delivery.commit");
       try {
-        return await receiving.commitReceivingCheck(args.deliveryId, viewer.userId);
+        return await receiving.commitReceivingCheck(args.deliveryId, viewer.userId, {
+          acknowledgeUnmapped: args.acknowledgeUnmapped ?? false,
+          acknowledgeZeroCost: args.acknowledgeZeroCost ?? false,
+        });
       } catch (e) {
         asGraphQLError(e);
       }

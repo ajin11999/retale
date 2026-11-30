@@ -25,9 +25,20 @@ export const typeDefs = /* GraphQL */ `
   "What we owe a party for: a goods supplier or a delivery courier/expedition."
   enum VendorKind { supplier expedition }
 
+  type VendorAlias {
+    id: ID!
+    vendorId: ID!
+    name: String!
+    createdAt: String!
+  }
+
   type Vendor {
     id: ID!
     name: String!
+    "Official / printed invoice name (e.g. 'PT. Nugraha Siti Kumala' for 'PT. NSK')."
+    legalName: String
+    "Alternate names this vendor uses on printed invoices."
+    aliases: [VendorAlias!]!
     "Supplier (goods) or expedition (courier/freight). Same AP for both."
     kind: VendorKind!
     phone: String
@@ -76,6 +87,7 @@ export const typeDefs = /* GraphQL */ `
   extend type Mutation {
     createVendor(
       name: String!
+      legalName: String
       kind: VendorKind
       phone: String
       email: String
@@ -90,6 +102,7 @@ export const typeDefs = /* GraphQL */ `
     updateVendor(
       id: ID!
       name: String
+      legalName: String
       kind: VendorKind
       phone: String
       email: String
@@ -101,6 +114,8 @@ export const typeDefs = /* GraphQL */ `
       preferredSendChannel: VendorSendChannel
       defaultShipToAddressId: ID
     ): Vendor!
+    addVendorAlias(vendorId: ID!, name: String!): VendorAlias!
+    removeVendorAlias(id: ID!): Boolean!
     setVendorArchived(id: ID!, archived: Boolean!): Vendor!
     "Hard delete — root-only. Refused if the vendor carries a non-zero AP balance."
     hardDeleteVendor(id: ID!): Boolean!
@@ -128,10 +143,14 @@ const iso = (v: Date | string | null | undefined): string | null =>
   v ? new Date(v).toISOString() : null;
 
 export const resolvers = {
+  VendorAlias: {
+    createdAt: (a: { createdAt: Date | string }) => iso(a.createdAt),
+  },
   Vendor: {
     createdAt: (v: { createdAt: Date | string }) => iso(v.createdAt),
     updatedAt: (v: { updatedAt: Date | string }) => iso(v.updatedAt),
     archivedAt: (v: { archivedAt: Date | string | null }) => iso(v.archivedAt),
+    aliases: (v: { id: string }) => vendors.listVendorAliases(v.id),
     defaultShipToAddress: async (v: { defaultShipToAddressId: string | null }) => {
       if (!v.defaultShipToAddressId) return null;
       try {
@@ -207,6 +226,31 @@ export const resolvers = {
       const { id, ...patch } = args;
       try {
         return await vendors.updateVendor(id, patch as never);
+      } catch (e) {
+        asGraphQLError(e);
+      }
+    },
+    addVendorAlias: async (
+      _: unknown,
+      args: { vendorId: string; name: string },
+      ctx: GraphQLContext,
+    ) => {
+      await requirePermission(ctx, "vendor.edit");
+      try {
+        return await vendors.addVendorAlias(args.vendorId, args.name);
+      } catch (e) {
+        asGraphQLError(e);
+      }
+    },
+    removeVendorAlias: async (
+      _: unknown,
+      args: { id: string },
+      ctx: GraphQLContext,
+    ): Promise<boolean> => {
+      await requirePermission(ctx, "vendor.edit");
+      try {
+        await vendors.removeVendorAlias(args.id);
+        return true;
       } catch (e) {
         asGraphQLError(e);
       }

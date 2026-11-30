@@ -1,0 +1,97 @@
+name: retale-dev
+
+services:
+  mariadb:
+    image: mariadb:11.4
+    container_name: retale-dev-mariadb
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: retale_dev
+      MARIADB_USER: retale_dev
+      MARIADB_PASSWORD: ${RETALE_DEV_DB_PASSWORD:?Use --env-file .env.retale-dev}
+      MARIADB_ROOT_PASSWORD: ${RETALE_DEV_DB_ROOT_PASSWORD:?Use --env-file .env.retale-dev}
+    ports:
+      - "127.0.0.1:13306:3306"
+    volumes:
+      - dbdata:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: packages/api/Dockerfile
+    image: retale-dev-api
+    container_name: retale-dev-api
+    env_file:
+      - path: .env.retale-dev.agents
+        required: false
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: mysql://retale_dev:${RETALE_DEV_DB_PASSWORD}@mariadb:3306/retale_dev
+      JWT_SIGNING_KEY: ${JWT_SIGNING_KEY:?Use --env-file .env.retale-dev}
+      TWO_FACTOR_ENC_KEY: ${TWO_FACTOR_ENC_KEY:?Use --env-file .env.retale-dev}
+      UPLOADS_DIR: /data/uploads
+      RETALE_DEV_FIXTURE: "1"
+      RETALE_DEV_LOGIN_PASSWORD: ${RETALE_DEV_LOGIN_PASSWORD:?Use --env-file .env.retale-dev}
+      RETALE_AGENT_ALLOW_HTTP: "1"
+      RETALE_AGENT_FIXTURE_KEY: ${RETALE_AGENT_FIXTURE_KEY:?Use --env-file .env.retale-dev}
+      RETALE_AGENT_FIXTURE_BASE_URL: http://fixture:3000/v1
+    volumes:
+      - uploads:/data/uploads
+    ports:
+      - "127.0.0.1:13000:3000"
+    healthcheck:
+      test: ["CMD", "bun", "-e", "const res = await fetch('http://127.0.0.1:3000/'); if (!res.ok) process.exit(1)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  fixture:
+    image: retale-dev-api
+    pull_policy: never
+    container_name: retale-dev-fixture
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      RETALE_AGENT_FIXTURE_KEY: ${RETALE_AGENT_FIXTURE_KEY}
+    command: ["bun", "scripts/retale-dev-provider.ts"]
+    ports:
+      - "127.0.0.1:13002:3000"
+    healthcheck:
+      test: ["CMD", "bun", "-e", "const res = await fetch('http://127.0.0.1:3000/'); if (!res.ok) process.exit(1)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  console:
+    build:
+      context: .
+      dockerfile: packages/console/Dockerfile
+    container_name: retale-dev-console
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      GRAPHQL_URL: http://api:3000/graphql
+      ORIGIN: http://127.0.0.1:13001
+      BODY_SIZE_LIMIT: 16M
+    ports:
+      - "127.0.0.1:13001:3000"
+    healthcheck:
+      test: ["CMD", "bun", "-e", "const res = await fetch('http://127.0.0.1:3000/login'); if (!res.ok) process.exit(1)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  dbdata:
+    name: retale-dev-dbdata
+  uploads:
+    name: retale-dev-uploads

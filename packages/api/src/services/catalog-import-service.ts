@@ -15,6 +15,7 @@ import {
   vendorCatalogImports,
   vendorCatalogItems,
   vendorCatalogPrices,
+  vendorCatalogTasks,
 } from "../db/schema/vendor-catalog.ts";
 import { db } from "../lib/db.ts";
 import { isMoney, roundMoney } from "../lib/money.ts";
@@ -56,10 +57,10 @@ export interface CatalogPreviewRow extends IncomingCatalogRow {
   action: "update" | "create";
 }
 
-const MAX_ROWS = 2000;
+export const MAX_CATALOG_ROWS = 2000;
 
 /** Minimal CSV parser: handles quoted fields, commas, and CRLF. */
-export function parseCatalogCsv(text: string): IncomingCatalogRow[] {
+export function parseCatalogCsv(text: string, enforceLimit = false): IncomingCatalogRow[] {
   const rows: string[][] = [];
   let field = "";
   let record: string[] = [];
@@ -119,7 +120,7 @@ export function parseCatalogCsv(text: string): IncomingCatalogRow[] {
   const mi = hasHeader ? idx(["moq", "min", "minimum"]) : 4;
   const ti = hasHeader ? idx(["note", "notes", "remark", "keterangan"]) : 5;
 
-  return data
+  const incoming = data
     .map((cols) => normalizeIncoming({
       vendorCode: ci >= 0 ? (cols[ci] ?? "") : "",
       name: ni >= 0 ? (cols[ni] ?? "") : "",
@@ -128,12 +129,15 @@ export function parseCatalogCsv(text: string): IncomingCatalogRow[] {
       moq: mi >= 0 ? (cols[mi] ?? "") : "",
       note: ti >= 0 ? (cols[ti] ?? "") : "",
     }))
-    .filter((r): r is IncomingCatalogRow => r !== null)
-    .slice(0, MAX_ROWS);
+    .filter((r): r is IncomingCatalogRow => r !== null);
+  if (enforceLimit && incoming.length > MAX_CATALOG_ROWS) {
+    throw new CatalogImportError("INVALID_INPUT", "Split the pricelist into files with no more than 2,000 rows.");
+  }
+  return incoming.slice(0, MAX_CATALOG_ROWS);
 }
 
 /** First-sheet-to-CSV, then the same parser — one code path for spreadsheets. */
-export function parseCatalogWorkbook(data: Uint8Array, filename: string): IncomingCatalogRow[] {
+export function parseCatalogWorkbook(data: Uint8Array, filename: string, warnings?: string[]): IncomingCatalogRow[] {
   let wb: XLSX.WorkBook;
   try {
     wb = XLSX.read(data, { type: "buffer" });
@@ -143,30 +147,24 @@ export function parseCatalogWorkbook(data: Uint8Array, filename: string): Incomi
   const sheet = wb.SheetNames[0] ? wb.Sheets[wb.SheetNames[0]!] : undefined;
   if (!sheet) throw new CatalogImportError("INVALID_INPUT", "Spreadsheet has no sheets.");
   const csv = XLSX.utils.sheet_to_csv(sheet);
-  return parseCatalogCsv(csv);
+  if (warnings && wb.SheetNames.length > 1) {
+    warnings.push(`Only the first worksheet (${wb.SheetNames[0]}) was imported. Upload other worksheets separately.`);
+  }
+  return parseCatalogCsv(csv, !!warnings);
 }
 
-function parseIdrPrice(raw: string): number | null {
-  // Accepts "12500", "12.500", "12,500", "Rp 12.500,00", "12500.50".
-  let s = raw.trim().replace(/^[Rr][Pp]\s*/, "").replace(/\s+/g, "");
-  if (!s) return null;
-  const hasComma = s.includes(",");
-  const hasDot = s.includes(".");
-  if (hasComma && hasDot) {
-    // Indonesian "12.500,75" → thousands dot, decimal comma.
-    s = s.replace(/\./g, "").replace(",", ".");
-  } else if (hasComma && !hasDot) {
-    // Ambiguous "12,500": treat comma as thousands when exactly 3 trailing digits.
-    s = /^(\d+),(\d{3})$/.test(s) ? s.replace(",", "") : s.replace(",", ".");
-  } else if (hasDot && !hasComma) {
-    // "12.500" (thousands) vs "12.50" (decimal): 3 trailing digits = thousands.
-    s = /^(\d+)\.(\d{3})$/.test(s) ? s.replace(".", "") : s;
-  }
-  s = s.replace(/[^0-9.]/g, "");
-  if (!s) return null;
-  const n = Number(s);
-  if (!Number.isFinite(n) || n < 0 || !isMoney(n)) return null;
-  return roundMoney(n);
+export function parseIdrPrice(raw: string): number | null {
+  // Three digits following one separator indicate a thousands group.
+  let value = raw.trim().replace(/^(?:Rp\.?|IDR)\s*/i, "");
+  if (/^\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?$/.test(value)) {
+    value = value.replaceAll(".", "").replace(",", ".");
+  } else if (/^\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?$/.test(value)) {
+    value = value.replaceAll(",", "");
+  } else if (/^\d+(?:[.,]\d{1,2})?$/.test(value)) {
+    value = value.replace(",", ".");
+  } else return null;
+  const price = Number(value);
+  return isMoney(price) && price < 1e17 ? price : null;
 }
 
 function normalizeIncoming(raw: {
@@ -190,7 +188,7 @@ function normalizeIncoming(raw: {
     name,
     unitText: typeof raw.unitText === "string" ? raw.unitText.trim().slice(0, 50) : "",
     priceMinor,
-    moq: Number.isInteger(moqNum) && moqNum > 0 ? moqNum : null,
+    moq: Number.isInteger(moqNum) && moqNum > 0 && moqNum <= 2_147_483_647 ? moqNum : null,
     note: typeof raw.note === "string" ? raw.note.trim().slice(0, 1000) : "",
   };
 }
@@ -248,97 +246,112 @@ export async function confirmCatalogImport(
   input: ConfirmCatalogImportInput,
   createdByUserId?: string,
 ): Promise<ConfirmCatalogImportResult> {
-  const imp = await db.query.vendorCatalogImports.findFirst({
-    where: eq(vendorCatalogImports.id, input.importId),
+  return db.transaction(async (tx) => {
+    const [record] = await tx.select().from(vendorCatalogImports)
+      .where(eq(vendorCatalogImports.id, input.importId)).for("update");
+    if (!record) throw new VendorCatalogError("IMPORT_NOT_FOUND");
+    if (record.vendorId !== input.vendorId) {
+      throw new VendorCatalogError("INVALID_INPUT", "Import does not belong to this vendor.");
+    }
+    if (record.status === "confirmed" || record.status === "failed") {
+      throw new VendorCatalogError("INVALID_INPUT", "This import cannot be confirmed again.");
+    }
+    const [task] = await tx.select({ importId: vendorCatalogTasks.importId }).from(vendorCatalogTasks)
+      .where(eq(vendorCatalogTasks.importId, input.importId));
+    if (task) throw new VendorCatalogError("INVALID_INPUT", "Apply the saved revision from the pricelist task.");
+    return writeCatalogImport(tx, input, createdByUserId);
   });
-  if (!imp) throw new VendorCatalogError("IMPORT_NOT_FOUND");
-  if (imp.vendorId !== input.vendorId) {
-    throw new VendorCatalogError("INVALID_INPUT", "import does not belong to this vendor");
-  }
+}
 
+export type CatalogTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/** Called inside the transaction that locks the import and validates its approval. */
+export async function writeCatalogImport(
+  tx: CatalogTransaction,
+  input: ConfirmCatalogImportInput,
+  createdByUserId?: string,
+): Promise<ConfirmCatalogImportResult> {
   let created = 0;
   let updated = 0;
   let skipped = 0;
   const now = new Date();
 
-  await db.transaction(async (tx) => {
-    for (const row of input.rows.slice(0, MAX_ROWS)) {
-      const name = (row.name ?? "").trim().slice(0, 300);
-      if (!name) {
+  for (const row of input.rows.slice(0, MAX_CATALOG_ROWS)) {
+    const name = (row.name ?? "").trim().slice(0, 300);
+    if (!name) {
+      skipped++;
+      continue;
+    }
+    const vendorCode = (row.vendorCode ?? "").trim().slice(0, 100);
+    const unitText = (row.unitText ?? "").trim().slice(0, 50) || null;
+    const note = (row.note ?? "").trim() || null;
+    if (row.matchedItemId) {
+      const existing = await tx
+        .select()
+        .from(vendorCatalogItems)
+        .where(eq(vendorCatalogItems.id, row.matchedItemId));
+      const prev: VendorCatalogItem | undefined = existing[0];
+      if (!prev || prev.vendorId !== input.vendorId) {
         skipped++;
         continue;
       }
-      const vendorCode = (row.vendorCode ?? "").trim().slice(0, 100);
-      const unitText = (row.unitText ?? "").trim().slice(0, 50) || null;
-      const note = (row.note ?? "").trim() || null;
-      if (row.matchedItemId) {
-        const existing = await tx
-          .select()
-          .from(vendorCatalogItems)
-          .where(eq(vendorCatalogItems.id, row.matchedItemId));
-        const prev: VendorCatalogItem | undefined = existing[0];
-        if (!prev || prev.vendorId !== input.vendorId) {
-          skipped++;
-          continue;
-        }
-        const priceChanged =
-          row.priceMinor !== null && row.priceMinor !== prev.priceMinor;
-        await tx
-          .update(vendorCatalogItems)
-          .set({
-            vendorCode: vendorCode || prev.vendorCode,
-            name,
-            unitText,
-            priceMinor: row.priceMinor ?? prev.priceMinor,
-            moq: row.moq ?? null,
-            note,
-            lastSeenAt: now,
-          })
-          .where(eq(vendorCatalogItems.id, prev.id));
-        if (priceChanged) {
-          await tx.insert(vendorCatalogPrices).values({
-            id: ulid(),
-            itemId: prev.id,
-            priceMinor: row.priceMinor!,
-            sourceImportId: input.importId,
-            createdByUserId: createdByUserId ?? null,
-          });
-        }
-        updated++;
-      } else {
-        if (row.priceMinor == null) {
-          skipped++;
-          continue;
-        }
-        const id = ulid();
-        await tx.insert(vendorCatalogItems).values({
-          id,
-          vendorId: input.vendorId,
-          vendorCode,
+      const priceChanged =
+        row.priceMinor != null && row.priceMinor !== prev.priceMinor;
+      await tx
+        .update(vendorCatalogItems)
+        .set({
+          vendorCode: vendorCode || prev.vendorCode,
           name,
           unitText,
-          priceMinor: row.priceMinor,
+          priceMinor: row.priceMinor ?? prev.priceMinor,
           moq: row.moq ?? null,
           note,
-          sourceImportId: input.importId,
           lastSeenAt: now,
-          createdByUserId: createdByUserId ?? null,
-        });
+        })
+        .where(eq(vendorCatalogItems.id, prev.id));
+      if (priceChanged) {
         await tx.insert(vendorCatalogPrices).values({
           id: ulid(),
-          itemId: id,
-          priceMinor: row.priceMinor,
+          itemId: prev.id,
+          priceMinor: row.priceMinor!,
           sourceImportId: input.importId,
           createdByUserId: createdByUserId ?? null,
         });
-        created++;
       }
+      updated++;
+    } else {
+      if (row.priceMinor == null) {
+        skipped++;
+        continue;
+      }
+      const id = ulid();
+      await tx.insert(vendorCatalogItems).values({
+        id,
+        vendorId: input.vendorId,
+        vendorCode,
+        name,
+        unitText,
+        priceMinor: row.priceMinor,
+        moq: row.moq ?? null,
+        note,
+        sourceImportId: input.importId,
+        lastSeenAt: now,
+        createdByUserId: createdByUserId ?? null,
+      });
+      await tx.insert(vendorCatalogPrices).values({
+        id: ulid(),
+        itemId: id,
+        priceMinor: row.priceMinor,
+        sourceImportId: input.importId,
+        createdByUserId: createdByUserId ?? null,
+      });
+      created++;
     }
-    await tx
-      .update(vendorCatalogImports)
-      .set({ status: "confirmed", rowCount: created + updated })
-      .where(eq(vendorCatalogImports.id, input.importId));
-  });
+  }
+  await tx
+    .update(vendorCatalogImports)
+    .set({ status: "confirmed", rowCount: created + updated })
+    .where(eq(vendorCatalogImports.id, input.importId));
   return { created, updated, skipped };
 }
 

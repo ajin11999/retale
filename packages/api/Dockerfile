@@ -12,6 +12,7 @@ WORKDIR /app
 COPY package.json bun.lock bunfig.toml ./
 COPY packages/api/package.json packages/api/
 COPY packages/catalog/package.json packages/catalog/
+COPY packages/cast/package.json packages/cast/
 COPY packages/console/package.json packages/console/
 COPY packages/shared/package.json packages/shared/
 # Flaky-link resilience (see packages/console/Dockerfile): retry the install,

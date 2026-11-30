@@ -374,10 +374,66 @@
       "breakpoints": true
     },
     {
+      "idx": 53,
+      "version": "5",
+      "when": 1792927015502,
+      "tag": "0053_fine_diamondback",
+      "breakpoints": true
+    },
+    {
       "idx": 54,
       "version": "5",
       "when": 1795061074783,
       "tag": "0054_mixed_iron_patriot",
+      "breakpoints": true
+    },
+    {
+      "idx": 55,
+      "version": "5",
+      "when": 1795431851532,
+      "tag": "0055_agent_workflows",
+      "breakpoints": true
+    },
+    {
+      "idx": 56,
+      "version": "5",
+      "when": 1795433205526,
+      "tag": "0056_invoice_import_files",
+      "breakpoints": true
+    },
+    {
+      "idx": 57,
+      "version": "5",
+      "when": 1795490927394,
+      "tag": "0057_ai_purchasing",
+      "breakpoints": true
+    },
+    {
+      "idx": 58,
+      "version": "5",
+      "when": 1795658027358,
+      "tag": "0058_stored_agent_credentials",
+      "breakpoints": true
+    },
+    {
+      "idx": 59,
+      "version": "5",
+      "when": 1795665572168,
+      "tag": "0059_vendor_pricelist_tasks",
+      "breakpoints": true
+    },
+    {
+      "idx": 60,
+      "version": "5",
+      "when": 1795673319516,
+      "tag": "0060_quick_picker",
+      "breakpoints": true
+    },
+    {
+      "idx": 61,
+      "version": "5",
+      "when": 1795744819442,
+      "tag": "0061_quick_picker_custom_lists",
       "breakpoints": true
     }
   ]

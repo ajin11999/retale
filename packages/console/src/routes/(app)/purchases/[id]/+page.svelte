@@ -45,6 +45,7 @@
       purchase(id: $id) {
         id
         vendorId
+        rfqId
         snapshotVendorName
         date
         sourceDocument
@@ -2123,6 +2124,9 @@
           {fmtDate(purchase.date)} · {t("purchaseDetail.revision")} {purchase.revision} ·
           {formatMoney(purchase.totalInvoiceCost)}
         </p>
+        {#if purchase.rfqId}
+          <a class="text-sm text-primary underline" href={`/rfqs/${purchase.rfqId}`}>Open source RFQ</a>
+        {/if}
       </div>
       <div class="flex items-center gap-3">
         <Badge class={statusClass(purchase.status)}>{t(`purchases.status.${purchase.status}`)}</Badge>
@@ -2273,7 +2277,7 @@
             size="sm"
             disabled={busy || invoiceBusy || !editable}
             onclick={openInvoicePicker}
-            >{invoiceBusy ? t("purchaseDetail.reading") : t("purchaseDetail.importInvoice")}</Button
+            >{invoiceBusy ? t("purchaseDetail.reading") : "Offline OCR import"}</Button
           >
           <input
             bind:this={invoiceFileInput}

@@ -42,6 +42,16 @@ type Query {
   Latest unit cost per variant across this vendor's non-cancelled purchases — for prefilling new PO lines.
   """
   vendorLastCosts(vendorId: ID!, excludePurchaseId: ID): [VendorLastCost!]!
+
+  """
+  Preview what receiving a PO will do: per-line planned qty, target location, landed cost after freight, plus unmappedLines and zeroCostLines.
+  """
+  purchaseReceiptPreview(purchaseId: ID!): PurchaseReceiptPreview!
+
+  """
+  Match a supplier invoice against a PO and preview qty/cost diffs and rounding deltas.
+  """
+  previewInvoiceReprice(purchaseId: ID!, invoice: InvoiceInput!): InvoiceRepricePreview!
   deliveries(status: DeliveryStatus, kind: DeliveryKind): [PurchaseDelivery!]!
   delivery(id: ID!): PurchaseDelivery
   customers(includeArchived: Boolean): [Customer!]!
@@ -59,6 +69,16 @@ type Query {
   pointOfSale(id: ID!): PointOfSale
   posSessions(posId: ID, limit: Int): [PosSession!]!
   posSession(id: ID!): PosSession
+  quickPickerRegisters: [QuickPickRegister!]!
+  quickPickerConfig(posId: ID!): QuickPickerConfig!
+
+  """
+  Search eligible SKU variants by SKU, barcode, product name, or variant label.
+  """
+  quickPickerVariantSearch(search: String!): [QuickPickVariant!]!
+
+  """Enabled tabs and eligible picks for an open POS session."""
+  posQuickPicker(posSessionId: ID!): QuickPickerConfig!
   order(id: ID!): Order
   orders(posSessionId: ID, customerId: ID, limit: Int): [Order!]!
 
@@ -127,6 +147,11 @@ type Query {
 
   """True when the configured LLM endpoint answers (Settings page probe)."""
   llmHealth: Boolean!
+  catalogTasks: [CatalogTaskSummary!]!
+  catalogTaskVendors: [CatalogTaskVendor!]!
+  catalogTask(id: ID!): CatalogTask!
+  catalogTaskRevision(id: ID!, revision: Int!): CatalogTaskReview!
+  catalogWorkbook(id: ID!, sheet: String, headerRow: Int): CatalogWorkbookPreview!
 
   """Catalog publish history, newest first."""
   catalogPublishes(limit: Int): [CatalogPublish!]!
@@ -156,6 +181,12 @@ type Query {
   Active addresses for the vendor ship-to picker. Gated on vendor.edit so a clerk can choose one without settings access.
   """
   shipToAddresses: [Address!]!
+  agents: [Agent!]!
+  agentAssignments: [AgentAssignment!]!
+  vendorInvoiceProfiles(vendorId: ID!): [VendorInvoiceProfile!]!
+  invoiceReview(purchaseId: ID!): InvoiceReview
+  rfqInvoiceReview(rfqId: ID!): InvoiceReview
+  appImprovements: [AppImprovement!]!
 
   """Sales volume — orders, units, revenue, by day."""
   salesReport(periodStart: String!, periodEnd: String!): SalesReport!
@@ -291,8 +322,10 @@ type Mutation {
   that differed from the current on-hand and were adjusted.
   """
   bulkAdjustStock(locationId: ID, reason: String!, lines: [BulkStockCountInput!]!): Int!
-  createVendor(name: String!, kind: VendorKind, phone: String, email: String, address: String, taxId: String, notes: String, leadTimeDays: Int, paymentTermsDays: Int, preferredSendChannel: VendorSendChannel, defaultShipToAddressId: ID): Vendor!
-  updateVendor(id: ID!, name: String, kind: VendorKind, phone: String, email: String, address: String, taxId: String, notes: String, leadTimeDays: Int, paymentTermsDays: Int, preferredSendChannel: VendorSendChannel, defaultShipToAddressId: ID): Vendor!
+  createVendor(name: String!, legalName: String, kind: VendorKind, phone: String, email: String, address: String, taxId: String, notes: String, leadTimeDays: Int, paymentTermsDays: Int, preferredSendChannel: VendorSendChannel, defaultShipToAddressId: ID): Vendor!
+  updateVendor(id: ID!, name: String, legalName: String, kind: VendorKind, phone: String, email: String, address: String, taxId: String, notes: String, leadTimeDays: Int, paymentTermsDays: Int, preferredSendChannel: VendorSendChannel, defaultShipToAddressId: ID): Vendor!
+  addVendorAlias(vendorId: ID!, name: String!): VendorAlias!
+  removeVendorAlias(id: ID!): Boolean!
   setVendorArchived(id: ID!, archived: Boolean!): Vendor!
 
   """
@@ -351,6 +384,21 @@ type Mutation {
   markPurchasePaid(purchaseId: ID!, vendorId: ID, amountMinor: Float, note: String): Purchase!
 
   """
+  Reprice an unreceived or already-received PO in one transaction, reversing and recreating live deliveries if received.
+  """
+  repricePurchase(purchaseId: ID!, lines: [PurchaseRepriceLineInput!]!, costNodes: [PurchaseRepriceCostInput!], reason: String!, expectedTotalMinor: Float): PurchaseRepriceResult!
+
+  """
+  Match a supplier invoice against a PO and preview qty/cost diffs and rounding deltas.
+  """
+  previewInvoiceReprice(purchaseId: ID!, invoice: InvoiceInput!): InvoiceRepricePreview!
+
+  """
+  Apply a matched supplier invoice reprice to a PO through repricePurchase.
+  """
+  applyInvoiceReprice(purchaseId: ID!, invoiceId: ID, invoice: InvoiceInput!, reason: String!): PurchaseRepriceResult!
+
+  """
   targetLocationId is required for an arrival (the default kind) and must be absent for a transit hop.
   """
   createDelivery(date: String!, biller: String, targetLocationId: ID, kind: DeliveryKind): PurchaseDelivery!
@@ -392,7 +440,7 @@ type Mutation {
   """
   Commit a draft delivery. Arrival: receives stock, recomputes WAC, advances the PO. Transit: banks freight, raises courier AP only.
   """
-  commitDelivery(id: ID!): PurchaseDelivery!
+  commitDelivery(id: ID!, acknowledgeUnmapped: Boolean, acknowledgeZeroCost: Boolean): PurchaseDelivery!
 
   """
   Reverse a delivered delivery (root only). Arrival: stock returns, WAC not re-valued. Transit: courier AP reversed, pool contribution dropped.
@@ -445,6 +493,11 @@ type Mutation {
 
   """Reopen a session to amend mistakes — root-only, within 24h of close."""
   reopenSession(id: ID!): PosSession!
+
+  """
+  Save the full register layout. Array order sets the tab and tile order.
+  """
+  saveQuickPicker(posId: ID!, expectedRevision: Int!, groups: [QuickPickGroupInput!]!): QuickPickerConfig!
 
   """
   Create an atomic POS order — closed on create against an open POS session.
@@ -561,7 +614,7 @@ type Mutation {
   """
   Commit the check: draft → delivered, receiving stock via the delivery commit.
   """
-  commitReceivingCheck(deliveryId: ID!): PurchaseDelivery!
+  commitReceivingCheck(deliveryId: ID!, acknowledgeUnmapped: Boolean, acknowledgeZeroCost: Boolean): PurchaseDelivery!
 
   """
   Upsert a vendor's code for a variant. isPreferred true demotes other vendors.
@@ -588,6 +641,14 @@ type Mutation {
   items (price change appends history), rows without create new ones.
   """
   confirmCatalogImport(importId: ID!, vendorId: ID!, rows: [CatalogImportRowInput!]!): CatalogImportResult!
+  saveCatalogTaskReview(id: ID!, revision: Int!, rows: [CatalogTaskRowEdit!]!): CatalogTask!
+  runCatalogTask(id: ID!, revision: Int!, correction: String): CatalogTask!
+  cancelCatalogTask(id: ID!, runId: ID!): CatalogTask!
+  deleteCatalogTask(id: ID!, revision: Int!): Boolean!
+  suggestCatalogWorkbookMapping(id: ID!, mapping: CatalogWorkbookMappingInput!, instruction: String!): CatalogWorkbookSuggestion!
+  mapCatalogWorkbook(id: ID!, revision: Int!, mapping: CatalogWorkbookMappingInput!, correction: String): CatalogTask!
+  applyCatalogTask(id: ID!, revision: Int!): CatalogTask!
+  sendCatalogTaskMessage(id: ID!, revision: Int!, message: String!): CatalogTask!
 
   """Edit one product's catalog visibility / display modes."""
   setProductCatalogSettings(id: ID!, onlineVisible: Boolean, onlinePriceMode: OnlinePriceMode, onlineStockMode: OnlineStockMode): Product!
@@ -635,6 +696,19 @@ type Mutation {
 
   """Hard delete. Vendors pointing here revert to the fallback address."""
   deleteAddress(id: ID!): Boolean!
+  saveAgent(input: AgentInput!): Agent!
+  assignAgent(task: AgentTask!, agentId: ID!): AgentAssignment!
+  testAgentConnection(id: ID!): Boolean!
+  saveVendorInvoiceProfile(vendorId: ID!, format: String!, instructions: String!, expectedPages: Int): VendorInvoiceProfile!
+  draftRfqWithAgent(input: AiRfqDraftInput!): AiRfqDraft!
+  saveAiRfq(input: AiRfqSaveInput!): RequestForQuotation!
+  confirmRfqInvoice(rfqId: ID!, revision: Int!, comparisonToken: String!, acknowledgeWarnings: Boolean!): InvoiceReview!
+  saveInvoiceReview(input: InvoiceReviewInput!): InvoiceReview!
+  deleteInvoiceReview(id: ID!, revision: Int!): Boolean!
+  applyInvoiceReview(purchaseId: ID!, revision: Int!, acknowledgeWarnings: Boolean!): InvoiceReview!
+  reportAppImprovement(input: AppImprovementInput!): AppImprovement!
+  generateImprovementPrompt(id: ID!): AppImprovement!
+  closeAppImprovement(id: ID!, status: ImprovementDisposition!): AppImprovement!
   createRequisition(name: String!): PurchaseRequisition!
   updateRequisition(id: ID!, name: String, status: RequisitionStatus): PurchaseRequisition!
   deleteRequisition(id: ID!): Boolean!
@@ -650,7 +724,7 @@ type Mutation {
   createRfqFromRequisitions(vendorId: ID, snapshotVendorName: String, date: String!, dueDate: String, memo: String, termsAndConditions: String, requisitionItemIds: [ID!]!): RequestForQuotation!
   importRfqItemsFromRequisition(rfqId: ID!, items: [ImportRfqItemInput!]!): RequestForQuotation!
   updateRfq(id: ID!, vendorId: ID, snapshotVendorName: String, date: String, dueDate: String, status: RfqStatus, memo: String, termsAndConditions: String): RequestForQuotation!
-  deleteRfq(id: ID!): Boolean!
+  deleteRfq(id: ID!, draftOnly: Boolean = false): Boolean!
   createRfqSection(rfqId: ID!, name: String!): RfqSection!
   updateRfqSection(id: ID!, name: String!): RfqSection!
   deleteRfqSection(id: ID!): Boolean!
@@ -993,9 +1067,24 @@ enum VendorKind {
   expedition
 }
 
+type VendorAlias {
+  id: ID!
+  vendorId: ID!
+  name: String!
+  createdAt: String!
+}
+
 type Vendor {
   id: ID!
   name: String!
+
+  """
+  Official / printed invoice name (e.g. 'PT. Nugraha Siti Kumala' for 'PT. NSK').
+  """
+  legalName: String
+
+  """Alternate names this vendor uses on printed invoices."""
+  aliases: [VendorAlias!]!
 
   """Supplier (goods) or expedition (courier/freight). Same AP for both."""
   kind: VendorKind!
@@ -1071,6 +1160,7 @@ enum PurchaseSendStatus {
 
 type Purchase {
   id: ID!
+  rfqId: ID
   vendorId: ID
   vendor: Vendor
 
@@ -1205,6 +1295,159 @@ Most recent unit cost a vendor charged for a variant (latest non-cancelled PO).
 type VendorLastCost {
   variantId: ID!
   unitCostMinor: Float!
+}
+
+input PurchaseRepriceLineInput {
+  itemId: ID!
+  qty: Float
+  unitCostMinor: Float!
+  taxPct: Int
+}
+
+input PurchaseRepriceCostInput {
+  description: String!
+  costMinor: Float!
+  vendorId: ID
+  parentIndex: Int
+}
+
+type PurchaseRepriceLineDiff {
+  itemId: ID!
+  description: String
+  variantId: ID
+  oldQty: Float!
+  newQty: Float!
+  oldUnitCostMinor: Float!
+  newUnitCostMinor: Float!
+  unitCostDeltaMinor: Float!
+  oldLineTotalMinor: Float!
+  newLineTotalMinor: Float!
+  lineTotalDeltaMinor: Float!
+  oldLandedUnitCostMinor: Float!
+  newLandedUnitCostMinor: Float!
+  landedUnitCostDeltaMinor: Float!
+  oldLandedCostMinor: Float!
+  newLandedCostMinor: Float!
+  landedCostDeltaMinor: Float!
+}
+
+type PurchaseRepriceResult {
+  purchase: Purchase!
+  reason: String!
+  oldTotalMinor: Float!
+  newTotalMinor: Float!
+  totalDeltaMinor: Float!
+  oldFreightMinor: Float!
+  newFreightMinor: Float!
+  freightDeltaMinor: Float!
+  lines: [PurchaseRepriceLineDiff!]!
+  lineDiffs: [PurchaseRepriceLineDiff!]!
+  deliveryId: ID
+  supersededDeliveryIds: [ID!]!
+}
+
+type PurchaseReceiptPreviewLine {
+  itemId: ID!
+  purchaseItem: PurchaseItem!
+  variantId: ID
+  description: String
+  qtyOrdered: Float!
+  qtyDelivered: Float!
+  plannedQty: Float!
+  unitCostMinor: Float!
+  baseCostMinor: Float!
+  freightMinor: Float!
+  transitFreightMinor: Float!
+  landedCostMinor: Float!
+  landedUnitCostMinor: Float!
+  isStock: Boolean!
+}
+
+type PurchaseReceiptPreview {
+  purchaseId: ID!
+  deliveryId: ID
+  targetLocationId: ID
+  targetLocation: Location
+  totalBaseCostMinor: Float!
+  totalFreightMinor: Float!
+  totalLandedCostMinor: Float!
+  lines: [PurchaseReceiptPreviewLine!]!
+  unmappedLines: [PurchaseItem!]!
+  zeroCostLines: [PurchaseItem!]!
+  canCommit: Boolean!
+}
+
+input InvoiceLineInput {
+  vendorCode: String!
+  qty: Float!
+  unitCostMinor: Float!
+  taxPct: Int
+  lineTotalMinor: Float
+}
+
+input InvoiceInput {
+  number: String!
+  date: String!
+  vendorName: String!
+  freightMinor: Float
+  totalMinor: Float
+  lines: [InvoiceLineInput!]!
+}
+
+type InvoiceMatchedLine {
+  invoiceLineIndex: Int!
+  vendorCode: String!
+  itemId: ID!
+  purchaseItem: PurchaseItem!
+  matchedVia: String!
+  oldQty: Float!
+  newQty: Float!
+  qtyDiff: Float!
+  oldUnitCostMinor: Float!
+  newUnitCostMinor: Float!
+  unitCostDiffMinor: Float!
+  taxPct: Int
+  oldLineTotalMinor: Float!
+  recomputedLineTotalMinor: Float!
+  printedLineTotalMinor: Float!
+  lineRoundingDeltaMinor: Float!
+}
+
+type InvoiceUnmatchedLine {
+  invoiceLineIndex: Int!
+  vendorCode: String!
+  qty: Float!
+  unitCostMinor: Float!
+  lineTotalMinor: Float!
+  reason: String!
+}
+
+type InvoiceAmbiguousLine {
+  invoiceLineIndex: Int!
+  vendorCode: String!
+  qty: Float!
+  unitCostMinor: Float!
+  candidateItemIds: [ID!]!
+  candidateItems: [PurchaseItem!]!
+}
+
+type InvoiceRepricePreview {
+  purchaseId: ID!
+  invoiceNumber: String!
+  invoiceDate: String!
+  invoiceVendorName: String!
+  vendorMatched: Boolean!
+  vendorMatchVia: String
+  vendorWarning: String
+  matchedLines: [InvoiceMatchedLine!]!
+  unmatchedLines: [InvoiceUnmatchedLine!]!
+  ambiguousLines: [InvoiceAmbiguousLine!]!
+  oldTotalMinor: Float!
+  recomputedTotalMinor: Float!
+  invoiceTotalMinor: Float!
+  roundingDeltaMinor: Float!
+  freightMinor: Float!
+  canApply: Boolean!
 }
 
 """One line for the bulk-add picker (reorder suggestions / by-stock)."""
@@ -1451,6 +1694,77 @@ type PosSession {
   notes: String
   createdAt: String!
   updatedAt: String!
+}
+
+enum QuickPickDisplayStyle {
+  badge
+  photo
+}
+
+enum QuickPickBadgeTone {
+  neutral
+  yellow
+  orange
+}
+
+type QuickPickRegister {
+  id: ID!
+  name: String!
+  code: String!
+}
+
+type QuickPickVariant {
+  id: ID!
+  productId: ID!
+  productName: String!
+  sku: String!
+  label: String
+  priceMinor: Float!
+  thumbnailUrl: String
+}
+
+type QuickPickItem {
+  variantId: ID!
+  variant: QuickPickVariant!
+  eligible: Boolean!
+  displayStyle: QuickPickDisplayStyle!
+  badgeText: String
+  badgeTone: QuickPickBadgeTone!
+  tileLabel: String
+}
+
+type QuickPickGroup {
+  key: String!
+  labelEn: String!
+  labelId: String!
+  enabled: Boolean!
+  items: [QuickPickItem!]!
+}
+
+type QuickPickerConfig {
+  posId: ID!
+  revision: Int!
+  maxVariants: Int!
+  groups: [QuickPickGroup!]!
+}
+
+input QuickPickItemInput {
+  variantId: ID!
+  displayStyle: QuickPickDisplayStyle!
+  badgeText: String
+  badgeTone: QuickPickBadgeTone! = neutral
+  tileLabel: String
+}
+
+input QuickPickGroupInput {
+  """
+  Stable register-scoped key. Use lowercase letters, digits, hyphens, or underscores.
+  """
+  key: String!
+  labelEn: String!
+  labelId: String!
+  enabled: Boolean!
+  items: [QuickPickItemInput!]!
 }
 
 enum OrderStatus {
@@ -1991,6 +2305,159 @@ type CatalogImportResult {
   skipped: Int!
 }
 
+type CatalogTaskSummary {
+  id: ID!
+  vendorId: ID!
+  vendorName: String!
+  fileName: String!
+  status: String!
+  modelUsed: String
+  createdAt: String!
+  revision: Int!
+  running: Boolean!
+}
+
+type CatalogTaskVendor {
+  id: ID!
+  name: String!
+}
+
+type CatalogTaskEvent {
+  id: ID!
+  kind: String!
+  message: String!
+  author: String
+  revision: Int
+  createdAt: String!
+}
+
+type CatalogTaskRow {
+  key: String!
+  vendorCode: String!
+  name: String!
+  unitText: String!
+  priceMinor: Float
+  moq: Int
+  note: String!
+  selected: Boolean!
+  excluded: Boolean
+  priceCorrected: Boolean
+  matchedItemId: ID
+  matchedName: String
+  oldPriceMinor: Float
+  issues: [String!]!
+  source: CatalogWorkbookSource
+}
+
+type CatalogWorkbookSource {
+  sheet: String!
+  row: Int!
+  priceCell: String!
+}
+
+type CatalogWorkbookSheet {
+  name: String!
+  firstRow: Int!
+  lastRow: Int!
+  headerRow: Int!
+  looksLikePricelist: Boolean!
+}
+
+type CatalogWorkbookColumn {
+  column: String!
+  label: String!
+}
+
+type CatalogWorkbookCell {
+  column: String!
+  text: String!
+}
+
+type CatalogWorkbookSample {
+  row: Int!
+  values: [CatalogWorkbookCell!]!
+}
+
+type CatalogWorkbookMapping {
+  sheet: String!
+  headerRow: Int!
+  firstRow: Int!
+  lastRow: Int
+  vendorCode: String!
+  name: String
+  unit: String
+  price: String!
+  moq: String
+  pack: String
+  defaultUnit: String
+}
+
+input CatalogWorkbookMappingInput {
+  sheet: String!
+  headerRow: Int!
+  firstRow: Int!
+  lastRow: Int
+  vendorCode: String!
+  name: String
+  unit: String
+  price: String!
+  moq: String
+  pack: String
+  defaultUnit: String
+}
+
+type CatalogWorkbookPreview {
+  sheets: [CatalogWorkbookSheet!]!
+  sheet: String!
+  columns: [CatalogWorkbookColumn!]!
+  sample: [CatalogWorkbookSample!]!
+  suggested: CatalogWorkbookMapping!
+  requiresMapping: Boolean!
+}
+
+type CatalogWorkbookSuggestion {
+  mapping: CatalogWorkbookMapping!
+  message: String!
+}
+
+input CatalogTaskRowEdit {
+  key: String!
+  vendorCode: String!
+  name: String!
+  unitText: String!
+  priceMinor: Float
+  moq: Int
+  note: String!
+  selected: Boolean!
+}
+
+type CatalogTaskReview {
+  rows: [CatalogTaskRow!]!
+  warnings: [String!]!
+}
+
+type CatalogTask {
+  id: ID!
+  vendorId: ID!
+  vendorName: String!
+  fileName: String!
+  status: String!
+  modelUsed: String
+  createdAt: String!
+  revision: Int!
+  running: Boolean!
+  activeRunId: ID
+  errorMessage: String
+  acceptsCorrections: Boolean!
+  isWorkbook: Boolean!
+  workbookMapping: CatalogWorkbookMapping
+  approvalCount: Int!
+  question: String
+  rows: [CatalogTaskRow!]!
+  warnings: [String!]!
+  events: [CatalogTaskEvent!]!
+}
+
 """How a product's price renders on the online catalog."""
 enum OnlinePriceMode {
   exclude
@@ -2143,6 +2610,208 @@ type Address {
   archivedAt: String
   createdAt: String!
   updatedAt: String!
+}
+
+enum AgentApiKind {
+  openai_chat_completions
+}
+
+enum AgentCredentialSource {
+  stored
+  environment
+}
+
+enum AgentTask {
+  invoice_extraction
+  improvement_prompt_generation
+  rfq_drafting
+  vendor_pricelist_extraction
+}
+
+type Agent {
+  id: ID!
+  name: String!
+  apiKind: AgentApiKind!
+  baseUrl: String!
+  model: String!
+  credentialRef: String!
+  credentialSource: AgentCredentialSource!
+  credentialConfigured: Boolean!
+  vision: Boolean!
+  text: Boolean!
+}
+
+input AgentInput {
+  id: ID
+  name: String!
+  apiKind: AgentApiKind!
+  baseUrl: String!
+  model: String!
+  credentialRef: String
+  apiKey: String
+  vision: Boolean!
+  text: Boolean!
+}
+
+type AgentAssignment {
+  task: AgentTask!
+  agentId: ID!
+}
+
+type VendorInvoiceProfile {
+  id: ID!
+  vendorId: ID!
+  format: String!
+  version: Int!
+  instructions: String!
+  expectedPages: Int
+}
+
+type InvoiceReviewLine {
+  supplierCode: String!
+  description: String!
+  quantity: Float
+  unitCostMinor: Float
+  lineTotalMinor: Float
+  page: Int
+  variantId: ID
+  acknowledgedUnmapped: Boolean!
+  candidates: [ID!]!
+}
+
+input InvoiceReviewLineInput {
+  supplierCode: String!
+  description: String!
+  quantity: Float
+  unitCostMinor: Float
+  lineTotalMinor: Float
+  page: Int
+  variantId: ID
+  acknowledgedUnmapped: Boolean!
+}
+
+type InvoiceReviewDraft {
+  number: String
+  date: String
+  vendorName: String
+  printedTotalMinor: Float
+  adjustmentsMinor: Float
+  declaredPages: Int
+  pageNumbers: [Int]!
+  lines: [InvoiceReviewLine!]!
+}
+
+type InvoiceReviewWarning {
+  code: String!
+  message: String!
+  row: Int
+}
+
+type InvoiceReviewSource {
+  id: ID!
+  name: String!
+  mediaType: String!
+  byteSize: Int!
+  pastedText: String
+}
+
+type InvoiceReview {
+  id: ID!
+  purchaseId: ID
+  rfqId: ID
+  comparisonToken: String
+  sources: [InvoiceReviewSource!]!
+  vendorId: ID!
+  format: String!
+  profileVersion: Int
+  agentName: String!
+  model: String!
+  revision: Int!
+  applied: Boolean!
+  uploadedPages: Int!
+  visibleTotalMinor: Float
+  draft: InvoiceReviewDraft!
+  warnings: [InvoiceReviewWarning!]!
+}
+
+input InvoiceReviewInput {
+  purchaseId: ID
+  rfqId: ID
+  revision: Int!
+  number: String
+  date: String
+  vendorName: String
+  printedTotalMinor: Float
+  adjustmentsMinor: Float
+  lines: [InvoiceReviewLineInput!]!
+}
+
+enum ImprovementStatus {
+  open
+  dismissed
+  resolved
+}
+
+enum ImprovementDisposition {
+  dismissed
+  resolved
+}
+
+type AppImprovement {
+  id: ID!
+  failure: String!
+  expected: String!
+  reproduction: String!
+  status: ImprovementStatus!
+  occurrences: Int!
+  prompt: String
+}
+
+input AppImprovementInput {
+  failure: String!
+  expected: String!
+  reproduction: String!
+  duplicateOf: ID
+}
+
+enum AiRfqSourceKind {
+  notes
+  requisition
+  reorder
+}
+
+input AiRfqDraftInput {
+  notes: String
+  requisitionItemIds: [ID!]
+  reorderSuggestionIds: [ID!]
+}
+
+type AiRfqDraftLine {
+  sourceKind: AiRfqSourceKind!
+  sourceId: ID
+  variantId: ID
+  sku: String
+  description: String!
+  quantity: Float
+}
+
+type AiRfqDraft {
+  memo: String!
+  lines: [AiRfqDraftLine!]!
+  warnings: [String!]!
+}
+
+input AiRfqSaveLine {
+  sourceKind: AiRfqSourceKind!
+  sourceId: ID
+  description: String!
+  quantity: Float
+}
+
+input AiRfqSaveInput {
+  vendorId: ID
+  memo: String
+  lines: [AiRfqSaveLine!]!
 }
 
 type SalesReportDay {
@@ -2350,6 +3019,8 @@ enum RfqStatus {
 type RequestForQuotation {
   id: ID!
   rfqNumber: String!
+  purchaseId: ID
+  hasInvoiceReview: Boolean!
   vendorId: ID
   snapshotVendorName: String!
   date: String!
@@ -2377,6 +3048,7 @@ type RfqItem {
   rfqId: ID!
   sectionId: ID
   requisitionItemId: ID
+  reorderSuggestionId: ID
   variantId: ID
   description: String
   qtyRequested: Float!

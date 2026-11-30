@@ -1,0 +1,180 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { CastClient } from "../client.ts";
+import { invoke } from "../index.ts";
+import { callTool, tools } from "../operations.ts";
+
+const apiRequire = createRequire(new URL("../../api/package.json", import.meta.url));
+const { buildSchema, parse, validate, getVariableValues } = apiRequire("graphql");
+const schema = buildSchema(await Bun.file(new URL("../../console/schema.graphql", import.meta.url)).text());
+const task = {
+  id: "review-a", revision: 2,
+  rows: [{ vendorCode: "PART-1", source: { sheet: "Parts", priceCell: "E2", row: 2 } }],
+  events: [{ message: "Parts!E2" }],
+};
+const invoice = { id: "invoice-a", revision: 2, comparisonToken: "reviewed-token", applied: false, draft: {
+  number: "SYN-12", date: null, vendorName: null, printedTotalMinor: null, adjustmentsMinor: null,
+  lines: [{ supplierCode: "A", description: "Clip", candidates: ["variant"], acknowledgedUnmapped: false }],
+}, warnings: [] };
+const number = "RFQ-SYN-12";
+const rfq = { id: "rfq-a", rfqNumber: number, items: [] };
+let workspace: string;
+const previous = process.env.RETALE_CAST_ATTACHMENTS_DIR;
+beforeAll(async () => {
+  workspace = await mkdtemp(join(tmpdir(), "cast-ops-"));
+  process.env.RETALE_CAST_ATTACHMENTS_DIR = join(workspace, "attachments");
+  await mkdir(process.env.RETALE_CAST_ATTACHMENTS_DIR);
+  for (const name of ["catalog.xlsx", "a.pdf", "b.png"]) {
+    await writeFile(join(process.env.RETALE_CAST_ATTACHMENTS_DIR, name), "synthetic bytes: " + name);
+  }
+  await writeFile(join(workspace, "outside.pdf"), "synthetic outside fixture");
+  await symlink(join(workspace, "outside.pdf"), join(process.env.RETALE_CAST_ATTACHMENTS_DIR, "linked.pdf"));
+});
+afterAll(async () => {
+  if (previous === undefined) delete process.env.RETALE_CAST_ATTACHMENTS_DIR;
+  else process.env.RETALE_CAST_ATTACHMENTS_DIR = previous;
+  await rm(workspace, { recursive: true, force: true });
+});
+
+function mockClient(
+  query: (name: string, variables: Record<string, unknown>) => unknown,
+  upload: (path: string, form: FormData) => unknown = () => { throw new Error("Unexpected upload"); },
+): CastClient {
+  return {
+    origin: "http://127.0.0.1:13000",
+    async graphql<T>(source: string, variables = {}) {
+      const document = parse(source);
+      expect(validate(schema, document).map((e: Error) => e.message)).toEqual([]);
+      const operation = document.definitions[0];
+      const { errors } = getVariableValues(schema, operation.variableDefinitions, variables);
+      expect(errors?.map((e: Error) => e.message) ?? []).toEqual([]);
+      return query(operation.name.value, variables) as T;
+    },
+    async upload<T>(path: string, data: FormData) { return await upload(path, data) as T; },
+  };
+}
+
+test("Retale queries and mutations use the API's schema and keep saved records portable", async () => {
+  const calls = new Set<string>();
+  const results: Record<string, unknown> = {
+    CastVendors: { vendors: [{ id: "vendor-a", name: "Synthetic" }] },
+    CastReorders: { reorderSuggestions: [] },
+    CastDraft: { draftRfqWithAgent: { memo: "Please quote", warnings: [], lines: [{ sourceKind: "notes", sourceId: null, description: "Clip", quantity: 2 }] } },
+    CastSave: { saveAiRfq: rfq },
+    CastRfqs: { rfqs: [{ ...rfq, id: "other", rfqNumber: number + "3" }, rfq] },
+    CastRfq: { rfq },
+    CastInvoice: { review: invoice },
+    CastPricelists: { catalogTasks: [{ id: "review-a" }] },
+    CastReview: { catalogTask: task },
+    CastRevision: { catalogTaskRevision: { rows: task.rows, warnings: [] } },
+    CastReply: { sendCatalogTaskMessage: task },
+  };
+  const client = mockClient((name, variables) => {
+    if (name === "CastRfq") expect(variables.id).toBe(rfq.id);
+    expect(name in results).toBe(true);
+    calls.add(name);
+    return results[name];
+  });
+  await callTool("find_vendors", { search: "synthetic" }, client);
+  await callTool("list_reorder_suggestions", { vendorId: "vendor-a" }, client);
+  const draft = await callTool("draft_rfq", { notes: "Two clips" }, client) as { lines: unknown[]; memo: string };
+  await callTool("save_rfq_draft", { lines: draft.lines, memo: draft.memo, vendorId: "vendor-a" }, client);
+  await callTool("find_rfqs", { search: number }, client);
+  const result = await callTool("get_rfq", { rfqNumber: number.toLowerCase() }, client);
+  expect(result).toMatchObject({ id: rfq.id });
+  expect(await callTool("get_rfq", { rfqNumber: "RFQ-SY" }, client)).toBeNull();
+  for (const target of [{ rfqId: rfq.id }, { purchaseId: "purchase-a" }]) {
+    const saved = await invoke("get_invoice_review", target, client);
+    expect(saved).toMatchObject({ id: invoice.id, revision: invoice.revision, draft: { lines: { items: [{ row: 1, supplierCode: "A" }] } } });
+    expect(saved).not.toHaveProperty("reviewPath");
+  }
+  await callTool("find_pricelist_reviews", { search: "review-a" }, client);
+  const current = await callTool("get_pricelist_review", { id: task.id, search: "parts!e2" }, client);
+  expect(current).toMatchObject({ rows: { total: 1, items: task.rows } });
+  expect(current).not.toHaveProperty("reviewPath");
+  const prior = await callTool("get_pricelist_review", { id: task.id, revision: 1 }, client);
+  expect(prior).toMatchObject({ revision: 1, rows: { total: 1 } });
+  await callTool("message_pricelist_review", { id: task.id, revision: 2, message: "Use ON FAKTUR" }, client);
+  expect(calls).toEqual(new Set(Object.keys(results)));
+});
+
+test("uploads original staged bytes for workbook and multiple invoice files with vendor text", async () => {
+  const client = mockClient((name) => name === "CastReview" ? { catalogTask: task } : { review: invoice },
+    async (path, form) => {
+      const files = form.getAll("file") as File[];
+      for (const file of files) expect(await file.text()).toEqual("synthetic bytes: " + file.name);
+      if (path === "/catalog-imports") {
+        expect(form.get("task")).toBe("true");
+        expect(form.get("instruction")).toBe("Use ON FAKTUR");
+        expect(files.map(f => f.name)).toEqual(["catalog.xlsx"]);
+        return { importId: task.id };
+      }
+      expect(path).toBe("/invoice-memory");
+      expect(files.map(f => f.name)).toEqual(["a.pdf", "b.png"]);
+      expect(form.get("text")).toBe("Vendor message");
+      expect(form.get("rfqId")).toBe(rfq.id);
+      return { rfqId: rfq.id, reviewId: "saved-invoice", reused: false };
+    });
+  expect(await callTool("start_pricelist_review", { vendorId: "vendor-a", file: "catalog.xlsx", instruction: "Use ON FAKTUR" }, client)).toMatchObject({ id: task.id });
+  expect(await callTool("review_invoice", { rfqId: rfq.id, files: ["a.pdf", "b.png"], text: "Vendor message" }, client)).toMatchObject({ reviewId: "saved-invoice" });
+});
+
+test("keeps the approval mutation out of free-form corrections and rejects files outside the staging root", async () => {
+  const client = mockClient(() => { throw new Error("Unexpected query"); });
+  for (const message of ["Approve", "  APPROVE review. ", "Approve!"]) {
+    await expect(invoke("message_pricelist_review", { id: task.id, revision: 2, message }, client)).rejects.toThrow("approve_pricelist_review");
+  }
+  for (const file of ["../outside.pdf", join(workspace, "outside.pdf"), "linked.pdf"]) {
+    await expect(callTool("review_invoice", { rfqId: rfq.id, files: [file] }, client)).rejects.toThrow(/Cast attachments directory|symbolic link/);
+  }
+  expect(tools.some(tool => /^(apply|send_rfq|create_po|deploy)/.test(tool.name))).toBe(false);
+});
+
+test("invoice corrections preserve untouched fields and approvals submit the reviewed revision", async () => {
+  const client = mockClient((name, variables) => {
+    switch (name) {
+      case "CastInvoice":
+        return { review: invoice };
+      case "CastCorrectInvoice":
+        expect(variables.input).toEqual({
+          rfqId: rfq.id, revision: 2, number: "SYN-12", vendorName: "Synthetic", date: null, printedTotalMinor: null, adjustmentsMinor: null,
+          lines: [{ supplierCode: "A", description: "Corrected clip", acknowledgedUnmapped: false }],
+        });
+        return { saved: { ...invoice, revision: 3 } };
+      case "CastConfirmInvoice":
+        expect(variables).toEqual({ id: rfq.id, revision: 3, token: "reviewed-token", acknowledgeWarnings: true });
+        return { approved: { ...invoice, applied: true, purchaseId: "draft-po", revision: 4 } };
+      case "CastApplyInvoice":
+        expect(variables).toEqual({ id: "open-po", revision: 3, acknowledgeWarnings: false });
+        return { approved: { ...invoice, applied: true, purchaseId: "open-po", revision: 4 } };
+      case "CastReply":
+        expect(variables).toEqual({ id: task.id, revision: 2, message: "Approve" });
+        return { sendCatalogTaskMessage: { ...task, status: "confirmed" } };
+      default:
+        throw new Error("Unexpected query");
+    }
+  });
+  const edits = { rfqId: rfq.id, header: { vendorName: "Synthetic" }, rows: [{ row: 1, description: "Corrected clip" }] };
+  expect(await invoke("correct_invoice_review", { ...edits, revision: 2 }, client)).toMatchObject({ revision: 3 });
+  await expect(invoke("correct_invoice_review", { ...edits, revision: 1 }, client)).rejects.toThrow("Reopen");
+  await expect(invoke("approve_invoice_review", { rfqId: rfq.id, revision: 3, acknowledgeWarnings: true }, client)).rejects.toThrow("comparison token");
+  expect(await invoke("approve_invoice_review", {
+    rfqId: rfq.id, revision: 3, comparisonToken: "reviewed-token", acknowledgeWarnings: true,
+  }, client)).toMatchObject({ applied: true, purchaseId: "draft-po" });
+  expect(await invoke("approve_invoice_review", {
+    purchaseId: "open-po", revision: 3, acknowledgeWarnings: false,
+  }, client)).toMatchObject({ applied: true, purchaseId: "open-po" });
+  expect(await invoke("approve_pricelist_review", { id: task.id, revision: 2 }, client)).toMatchObject({ status: "confirmed" });
+});
+
+test("import-only users can look up eligible vendors through the import permission", async () => {
+  const client = mockClient((name) => {
+    if (name === "CastVendors") throw new Error("Missing permission: vendor.edit");
+    expect(name).toBe("CastImportVendors");
+    return { catalogTaskVendors: [{ id: "vendor-a", name: "Synthetic" }] };
+  });
+  expect(await callTool("find_vendors", {}, client)).toMatchObject({ total: 1 });
+});

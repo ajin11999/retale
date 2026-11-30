@@ -2,7 +2,7 @@
   "version": "5",
   "dialect": "mysql",
   "id": "41bfa182-1c71-4de5-8e7e-8451f10af42e",
-  "prevId": "6156fbb3-41e8-4b3f-b830-629c985dac4c",
+  "prevId": "77fd726c-8c3c-4283-bc84-f5c2c5db5460",
   "tables": {
     "addresses": {
       "name": "addresses",
@@ -6293,6 +6293,88 @@
       },
       "checkConstraint": {}
     },
+    "vendor_aliases": {
+      "name": "vendor_aliases",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "varchar(26)",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "vendor_id": {
+          "name": "vendor_id",
+          "type": "varchar(26)",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "name": {
+          "name": "name",
+          "type": "varchar(300)",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp",
+          "primaryKey": false,
+          "notNull": true,
+          "autoincrement": false
+        }
+      },
+      "indexes": {
+        "vendor_aliases_vendor_id_idx": {
+          "name": "vendor_aliases_vendor_id_idx",
+          "columns": [
+            "vendor_id"
+          ],
+          "isUnique": false
+        },
+        "vendor_aliases_name_idx": {
+          "name": "vendor_aliases_name_idx",
+          "columns": [
+            "name"
+          ],
+          "isUnique": false
+        }
+      },
+      "foreignKeys": {
+        "vendor_aliases_vendor_id_vendors_id_fk": {
+          "name": "vendor_aliases_vendor_id_vendors_id_fk",
+          "tableFrom": "vendor_aliases",
+          "tableTo": "vendors",
+          "columnsFrom": [
+            "vendor_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "vendor_aliases_id": {
+          "name": "vendor_aliases_id",
+          "columns": [
+            "id"
+          ]
+        }
+      },
+      "uniqueConstraints": {
+        "vendor_aliases_vendor_name_unique": {
+          "name": "vendor_aliases_vendor_name_unique",
+          "columns": [
+            "vendor_id",
+            "name"
+          ]
+        }
+      },
+      "checkConstraint": {}
+    },
     "vendor_catalog_imports": {
       "name": "vendor_catalog_imports",
       "columns": {
@@ -7051,6 +7133,13 @@
           "type": "varchar(300)",
           "primaryKey": false,
           "notNull": true,
+          "autoincrement": false
+        },
+        "legal_name": {
+          "name": "legal_name",
+          "type": "varchar(300)",
+          "primaryKey": false,
+          "notNull": false,
           "autoincrement": false
         },
         "kind": {

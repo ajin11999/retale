@@ -8,6 +8,7 @@ WORKDIR /app
 COPY package.json bun.lock bunfig.toml ./
 COPY packages/api/package.json packages/api/
 COPY packages/catalog/package.json packages/catalog/
+COPY packages/cast/package.json packages/cast/
 COPY packages/console/package.json packages/console/
 COPY packages/shared/package.json packages/shared/
 # Same flaky-link resilience as the runtime stage below: the install corrupts
@@ -28,6 +29,7 @@ WORKDIR /app
 COPY package.json bun.lock bunfig.toml ./
 COPY packages/api/package.json packages/api/
 COPY packages/catalog/package.json packages/catalog/
+COPY packages/cast/package.json packages/cast/
 COPY packages/console/package.json packages/console/
 COPY packages/shared/package.json packages/shared/
 # Flaky-link resilience: the install corrupts ~1 random tarball per run; with the

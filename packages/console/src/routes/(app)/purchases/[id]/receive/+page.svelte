@@ -100,8 +100,17 @@
   `);
 
   const CommitReceivingCheck = graphql(`
-    mutation ConsoleCommitReceivingCheck($deliveryId: ID!) {
-      commitReceivingCheck(deliveryId: $deliveryId) { id status }
+    mutation ConsoleCommitReceivingCheck(
+      $deliveryId: ID!
+      $acknowledgeUnmapped: Boolean
+    ) {
+      commitReceivingCheck(
+        deliveryId: $deliveryId
+        acknowledgeUnmapped: $acknowledgeUnmapped
+      ) {
+        id
+        status
+      }
     }
   `);
 
@@ -247,10 +256,51 @@
   async function commitCheck() {
     if (!draft) return;
     if (!confirm(t("purchaseReceive.confirmCommit"))) return;
-    const ok = await run(t("purchaseReceive.savedCheck"), () =>
-      CommitReceivingCheck.mutate({ deliveryId: draft.id }),
-    );
-    if (ok) await refetch();
+
+    busy = true;
+    feedback = null;
+    try {
+      let res = await CommitReceivingCheck.mutate({
+        deliveryId: draft.id,
+        acknowledgeUnmapped: false,
+      });
+      if (res.errors?.length) {
+        const message = res.errors[0].message;
+        // A PO with free-text lines (no product) refuses to commit until the
+        // clerk acknowledges that those lines carry cost only and cannot be
+        // stocked. Surface the list, then retry with the acknowledgement.
+        if (message.startsWith("cannot receive PO with unmapped lines")) {
+          const freeText = lines.filter((l) => !l.purchaseItem.variantId);
+          const list = freeText
+            .map((l) => `• ${l.purchaseItem.description ?? l.purchaseItem.id}`)
+            .join("\n");
+          if (
+            !confirm(
+              t("purchaseReceive.confirmUnmapped", {
+                count: freeText.length,
+                lines: list,
+              }),
+            )
+          ) {
+            return;
+          }
+          res = await CommitReceivingCheck.mutate({
+            deliveryId: draft.id,
+            acknowledgeUnmapped: true,
+          });
+        }
+      }
+      if (res.errors?.length) {
+        feedback = { ok: false, text: res.errors[0].message };
+        return;
+      }
+      feedback = { ok: true, text: t("purchaseReceive.savedCheck") };
+      await refetch();
+    } catch (e) {
+      feedback = { ok: false, text: e instanceof Error ? e.message : String(e) };
+    } finally {
+      busy = false;
+    }
   }
 
   // True while any line still has stock owed — the Fill button's enable gate.

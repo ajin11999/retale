@@ -9,6 +9,15 @@ describe("roundMoney", () => {
     expect(roundMoney(10)).toBe(10);
     expect(roundMoney(-3.255)).toBe(-3.25);
   });
+  test("prevents IEEE-754 drift when summing multi-line delivery costs", () => {
+    // 419.45 + 1680 + 4063.10 in raw float is 6162.550000000001 (fails isMoney)
+    const lines = [419.45, 1680, 4063.1];
+    const rawSum = lines.reduce((a, b) => a + b, 0);
+    expect(isMoney(rawSum)).toBe(false);
+    const roundedSum = lines.reduce((a, b) => roundMoney(a + b), 0);
+    expect(roundedSum).toBe(6162.55);
+    expect(isMoney(roundedSum)).toBe(true);
+  });
 });
 
 describe("isMoney", () => {
