@@ -29,6 +29,7 @@ landed cost; the whole operation is transactional and reversible.
 | `packages/stockeeper` | Warehouse receiving & stock reconcile — Flutter (Android) |
 | `packages/workshop` | Offline workshop-service job sheets that submit paid sales — Flutter |
 | `packages/shared` | Shared TypeScript types for api + web packages |
+| [`packages/cast`](packages/cast/README.md#set-up-cast-on-another-pc-on-the-lan) | Retale Cast chat tools and setup for a LAN workstation |
 
 ## Quick start
 

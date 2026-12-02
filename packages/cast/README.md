@@ -2,35 +2,74 @@
 
 Open this folder in your agent client and start a conversation. “What should I reorder from Federal?” works as a first message. You can supply the vendor’s WhatsApp text, an invoice, or a pricelist later in the same chat.
 
-## Start on this workstation
+## Set up Cast on another PC on the LAN
 
-From the repository root, install dependencies once with `bun install --frozen-lockfile`. Then sign in to the development Retale instance using your own account and start either client:
+Cast runs on your workstation and connects to the existing Retale server. The browser console uses HTTPS port `443` and Cast uses the Retale API on HTTPS port `8443`. This setup requires Git, Bun, and Codex or OpenCode on the workstation.
 
-```sh
-cd packages/cast
-bun --no-env-file index.ts login
-bun --no-env-file launch.ts opencode --dev-model
+### Clone the repo and get the server certificate
+
+```bash
+git clone https://github.com/ajin11999/retale.git
+cd retale
+bun install --frozen-lockfile
 ```
 
-To open Codex, run `bun --no-env-file launch.ts codex --dev-model` instead. Both launchers select the configured API-key model. The dev shortcut reads the existing invoice model profile from `.env.retale-dev.agents` and connects to `http://127.0.0.1:13000`. Start typing in the native client. Use its session list to reopen a previous conversation.
+Copy the public `retale-root.crt` from the Retale server to the root of this checkout. This tells Cast which certificate authority to trust for the LAN API. See step 6 of the deployment guide for the command to export the certificate on the server. [Retale deployment guide](../../deploy/README.md#first-time-setup)
 
-## Use your own API profile or the live Retale instance
+### Sign in and start Cast
 
-The Retale login controls which business records you can access. The model API key pays for the native client’s model calls. Retale uses the agents assigned in its own settings for server-side document extraction and RFQ drafting.
+Run the commands for your shell from the repository root. Use your Retale username, password, and authenticator code if prompted. Set the model base URL and model ID to your existing API profile. Both bundled clients use the Responses API with function calling. The model key pays for the client’s model calls. Retale uses its assigned server-side agents for document extraction and RFQ drafting.
 
-Set the following in your workstation environment:
+**Windows PowerShell**
 
-- `RETALE_CAST_API_URL` is the **Retale API origin**. The production LAN API is `https://192.168.0.251:8443`. For development the default is `http://127.0.0.1:13000`.
-- `RETALE_CAST_MODEL_BASE_URL` is your model provider’s API base URL, including its API prefix (typically `/v1`). The two bundled client profiles use the Responses API with function calling.
-- `RETALE_CAST_MODEL` is the model ID. Supply `RETALE_CAST_MODEL_KEY` from your workstation’s secret manager or private environment.
+```powershell
+$env:RETALE_CAST_API_URL = 'https://192.168.0.251:8443'
+$env:NODE_EXTRA_CA_CERTS = (Resolve-Path .\retale-root.crt).Path
+$env:RETALE_CAST_MODEL_BASE_URL = Read-Host 'Model API base URL (include its API prefix, usually /v1)'
+$env:RETALE_CAST_MODEL = Read-Host 'Model ID'
+$key = Read-Host 'Model API key' -AsSecureString
+$env:RETALE_CAST_MODEL_KEY = [System.Net.NetworkCredential]::new('', $key).Password
+Remove-Variable key
+Set-Location packages/cast
+bun --no-env-file index.ts login
+bun --no-env-file index.ts status
+bun --no-env-file launch.ts codex
+```
 
-For the LAN API, trust Retale’s local CA. You can set `NODE_EXTRA_CA_CERTS` to the absolute path of the trusted `retale-root.crt` before launching Bun. Run `bun --no-env-file index.ts login` for that API origin, then `bun --no-env-file launch.ts opencode` or `bun --no-env-file launch.ts codex`. Password and two-factor inputs stay in the terminal. `index.ts status` shows the active origin and username, and `index.ts logout` revokes that session. Each origin has its own session in the user-private Cast state directory.
+**Bash on Linux, macOS, or WSL**
 
-For a desktop client, add `--configure-only` to the launch command, open this folder as a trusted project, and make the provider key available as `RETALE_CAST_MODEL_KEY` to the desktop process. The generated OpenCode and Codex project profiles contain endpoint and model settings. The launch commands supply the key through the process environment.
+```bash
+export RETALE_CAST_API_URL=https://192.168.0.251:8443
+export NODE_EXTRA_CA_CERTS="$PWD/retale-root.crt"
+read -rp 'Model API base URL (include its API prefix, usually /v1): ' RETALE_CAST_MODEL_BASE_URL
+read -rp 'Model ID: ' RETALE_CAST_MODEL
+read -rsp 'Model API key: ' RETALE_CAST_MODEL_KEY
+printf '\n'
+export RETALE_CAST_MODEL_BASE_URL RETALE_CAST_MODEL RETALE_CAST_MODEL_KEY
+cd packages/cast
+bun --no-env-file index.ts login
+bun --no-env-file index.ts status
+bun --no-env-file launch.ts codex
+```
 
-## Work across clients
+`status` should show the LAN API origin and your Retale username. If it cannot connect while the browser console opens, check that the workstation can reach TCP port `8443`. If it reports a certificate error, check that `NODE_EXTRA_CA_CERTS` points to the certificate exported from that server.
 
-- Save a draft in Retale, then give another client the RFQ number or the pricelist task ID. For example, “Continue RFQ-1042. The vendor says two clips are available. Review invoice.pdf against that RFQ.” Each client keeps its own native conversation history.
+For OpenCode, replace `codex` with `opencode` in the launch command. For a desktop client, add `--configure-only`, open `packages/cast` as a trusted project, and make `RETALE_CAST_MODEL_KEY` and `NODE_EXTRA_CA_CERTS` available to the desktop process. Keep model keys in your workstation environment or secret manager. Cast stores a separate sign-in session for each API origin on each workstation. To revoke the current sign-in, run `bun --no-env-file index.ts logout`.
+
+## Start with the local development stack
+
+From the repository root, run `bun install --frozen-lockfile`. The commands below use the local development API at `http://127.0.0.1:13000` and the invoice model profile in `.env.retale-dev.agents`.
+
+```bash
+cd packages/cast
+export RETALE_CAST_API_URL=http://127.0.0.1:13000
+bun --no-env-file index.ts login
+bun --no-env-file launch.ts codex --dev-model
+```
+
+## Work across clients and workstations
+
+- Drafts and reviews saved in Retale can be reopened on another workstation using the same API origin and an account with access. Give the client the RFQ number or the pricelist task ID. For example, “Continue RFQ-1042. The vendor says two clips are available. Review invoice.pdf against that RFQ.” Each client keeps its own conversation history.
 - For original document uploads, place files in `attachments/` here or set `RETALE_CAST_ATTACHMENTS_DIR` to your vendor-document folder before starting the client. Refer to files by name. This lets Retale read the original workbook cells and PDF pages even when a harness sends only an image preview. Pasted invoice text works on its own.
 - Ask for source cells, corrections or an earlier revision in chat. Cast shows the proposed changes and warnings in the conversation. Reply there to approve the exact revision. Cast returns the saved review ID or draft PO ID after approval.
 - For application changes, Cast presents the diff and dev test results in chat for your approval before deployment.
