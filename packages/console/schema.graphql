@@ -18,6 +18,7 @@ type Query {
   products(search: String, includeArchived: Boolean): [Product!]!
   product(id: ID!): Product
   searchVariants(search: String!, limit: Int): [ProductVariant!]!
+  locationVariantOptions(locationId: ID, search: String, limit: Int, offset: Int): [LocationVariantOption!]!
   locations(includeArchived: Boolean): [Location!]!
   location(id: ID!): Location
   variantStock(variantId: ID!): [StockLocation!]!
@@ -26,7 +27,7 @@ type Query {
   """
   Every variant holding stock at a location (locationId null = unlocated root).
   """
-  locationStockLevels(locationId: ID): [LocationStockLevel!]!
+  locationStockLevels(locationId: ID, usePreferredLocations: Boolean): [LocationStockLevel!]!
   vendors(includeArchived: Boolean, kind: VendorKind): [Vendor!]!
   vendor(id: ID!): Vendor
   vendorLedger(vendorId: ID!, limit: Int): [VendorLedgerEntry!]!
@@ -291,7 +292,7 @@ type Mutation {
   """
   mergeProducts(targetId: ID!, sourceIds: [ID!]!, labels: [VariantLabelOverride!]): Product!
   addVariant(productId: ID!, variant: VariantInput!): ProductVariant!
-  updateVariant(id: ID!, sku: String, barcode: String, label: String, unit: VariantUnit, qtyDecimals: Int, priceMinor: Float, costMinor: Float, sortOrder: Int, interchangeGroupId: ID): ProductVariant!
+  updateVariant(id: ID!, sku: String, barcode: String, label: String, unit: VariantUnit, qtyDecimals: Int, priceMinor: Float, costMinor: Float, sortOrder: Int, interchangeGroupId: ID, preferredLocationId: ID): ProductVariant!
   deleteVariant(id: ID!): Boolean!
   setPriceTiers(variantId: ID!, tiers: [PriceTierInput!]!): [PriceTier!]!
 
@@ -299,8 +300,8 @@ type Mutation {
   Replace a bundle's components wholesale. The variant's product must be kind='bundle'.
   """
   setBundleComponents(bundleVariantId: ID!, components: [BundleComponentInput!]!): [BundleComponent!]!
-  createLocation(name: String!, parentId: ID, code: String, notes: String, sortOrder: Int): Location!
-  updateLocation(id: ID!, name: String, parentId: ID, code: String, notes: String, sortOrder: Int): Location!
+  createLocation(name: String!, parentId: ID, code: String, notes: String, sortOrder: Int, gridCells: [[Int!]!], gridColor: String): Location!
+  updateLocation(id: ID!, name: String, parentId: ID, code: String, notes: String, sortOrder: Int, gridCells: [[Int!]!], gridColor: String, expectedGridRevision: Int): Location!
   setLocationArchived(id: ID!, archived: Boolean!): Location!
 
   """
@@ -321,7 +322,7 @@ type Mutation {
   transaction (locationId null = unlocated root). Returns the number of lines
   that differed from the current on-hand and were adjusted.
   """
-  bulkAdjustStock(locationId: ID, reason: String!, lines: [BulkStockCountInput!]!): Int!
+  bulkAdjustStock(locationId: ID, usePreferredLocations: Boolean, reason: String!, lines: [BulkStockCountInput!]!): Int!
   createVendor(name: String!, legalName: String, kind: VendorKind, phone: String, email: String, address: String, taxId: String, notes: String, leadTimeDays: Int, paymentTermsDays: Int, preferredSendChannel: VendorSendChannel, defaultShipToAddressId: ID): Vendor!
   updateVendor(id: ID!, name: String, legalName: String, kind: VendorKind, phone: String, email: String, address: String, taxId: String, notes: String, leadTimeDays: Int, paymentTermsDays: Int, preferredSendChannel: VendorSendChannel, defaultShipToAddressId: ID): Vendor!
   addVendorAlias(vendorId: ID!, name: String!): VendorAlias!
@@ -401,8 +402,8 @@ type Mutation {
   """
   targetLocationId is required for an arrival (the default kind) and must be absent for a transit hop.
   """
-  createDelivery(date: String!, biller: String, targetLocationId: ID, kind: DeliveryKind): PurchaseDelivery!
-  updateDelivery(id: ID!, date: String, biller: String, targetLocationId: ID): PurchaseDelivery!
+  createDelivery(date: String!, biller: String, targetLocationId: ID, usePreferredLocations: Boolean, kind: DeliveryKind): PurchaseDelivery!
+  updateDelivery(id: ID!, date: String, biller: String, targetLocationId: ID, usePreferredLocations: Boolean): PurchaseDelivery!
 
   """Discard a draft delivery and its cost tree."""
   deleteDelivery(id: ID!): Boolean!
@@ -543,7 +544,7 @@ type Mutation {
   """
   Create a return order against a closed original. Refund as cash or store credit.
   """
-  createReturn(originalOrderId: ID!, posSessionId: ID!, items: [ReturnItemInput!]!, refundMethod: RefundMethod!): Order!
+  createReturn(originalOrderId: ID!, posSessionId: ID!, items: [ReturnItemInput!]!, refundMethod: RefundMethod!, usePreferredLocations: Boolean): Order!
   createTrackingAccount(name: String!, accountCategory: String!, counterCategory: String!, parentId: ID, code: String, notes: String): TrackingAccount!
   updateTrackingAccount(id: ID!, name: String, accountCategory: String, counterCategory: String, parentId: ID, code: String, notes: String): TrackingAccount!
   setTrackingAccountArchived(id: ID!, archived: Boolean!): TrackingAccount!
@@ -572,7 +573,7 @@ type Mutation {
   setTrackingAccountVariants(accountId: ID!, variantIds: [ID!]!): [TrackingLinkedVariant!]!
 
   """Draft a transfer between two locations. Moves no stock yet."""
-  createStockTransfer(targetLocationId: ID!, items: [StockTransferItemInput!], notes: String): StockTransfer!
+  createStockTransfer(targetLocationId: ID!, usePreferredLocations: Boolean, items: [StockTransferItemInput!], notes: String): StockTransfer!
 
   """Dispatch a draft — debits stock from the source location."""
   dispatchStockTransfer(id: ID!): StockTransfer!
@@ -584,7 +585,7 @@ type Mutation {
   removeStockTransferItem(id: ID!, itemId: ID!): StockTransfer!
 
   """Receive an in-transit transfer — credits stock to the target location."""
-  receiveStockTransfer(id: ID!): StockTransfer!
+  receiveStockTransfer(id: ID!, usePreferredLocations: Boolean): StockTransfer!
 
   """Cancel a transfer; an in-transit one has its stock returned to source."""
   cancelStockTransfer(id: ID!, reason: String!): StockTransfer!
@@ -606,7 +607,7 @@ type Mutation {
   """
   Start a receiving check for a purchase, or resume the one already open.
   """
-  startReceivingCheck(purchaseId: ID!, targetLocationId: ID!): PurchaseDelivery!
+  startReceivingCheck(purchaseId: ID!, targetLocationId: ID, usePreferredLocations: Boolean): PurchaseDelivery!
 
   """Upsert one counted line; qty 0 removes it. Save-as-you-go."""
   setReceivingCheckLine(deliveryId: ID!, purchaseItemId: ID!, qty: Float!): PurchaseDelivery!
@@ -864,11 +865,20 @@ type ProductVariant {
   """The parent product."""
   product: Product!
   interchangeGroupId: ID
+  preferredLocationId: ID
 
   """
   Per-location stock rows for this variant (locationId null = unlocated root).
   """
   stock: [StockLocation!]!
+}
+
+type LocationVariantOption {
+  id: ID!
+  productName: String!
+  label: String
+  sku: String!
+  preferredLocationId: ID
 }
 
 """
@@ -948,6 +958,7 @@ input VariantInput {
   costMinor: Float
   sortOrder: Int
   interchangeGroupId: ID
+  preferredLocationId: ID
 }
 
 input PriceTierInput {
@@ -967,6 +978,13 @@ type Location {
   code: String
   notes: String
   sortOrder: Int!
+
+  """
+  Occupied cells in the parent's grid. Unplaced locations have an empty footprint.
+  """
+  gridCells: [[Int!]!]!
+  gridColor: String!
+  gridRevision: Int!
   archivedAt: String
   createdAt: String!
   updatedAt: String!
@@ -1027,6 +1045,8 @@ type LocationStockLevel {
   unit: VariantUnit!
   qtyDecimals: Int!
   onHand: Float!
+  locationId: ID
+  preferredLocationName: String
 }
 
 """
@@ -1035,6 +1055,7 @@ One line of a bulk count: a variant and its counted on-hand at the location.
 input BulkStockCountInput {
   variantId: ID!
   countedQty: Float!
+  expectedLocationId: ID
 }
 
 enum VendorLedgerType {
@@ -1517,6 +1538,7 @@ type PurchaseDelivery {
 
   """Where stock lands on commit. Always null for a transit delivery."""
   targetLocationId: ID
+  usePreferredLocations: Boolean!
   targetLocation: Location
 
   """Set when this delivery is a receiving check tied to a single purchase."""
@@ -1738,7 +1760,14 @@ type QuickPickGroup {
   labelEn: String!
   labelId: String!
   enabled: Boolean!
+  sections: [QuickPickSection!]!
   items: [QuickPickItem!]!
+}
+
+type QuickPickSection {
+  key: String!
+  label: String!
+  variantIds: [ID!]!
 }
 
 type QuickPickerConfig {
@@ -1764,7 +1793,18 @@ input QuickPickGroupInput {
   labelEn: String!
   labelId: String!
   enabled: Boolean!
+
+  """
+  Ordered headings. Omit to keep existing sections, or pass an empty list to clear them.
+  """
+  sections: [QuickPickSectionInput!]
   items: [QuickPickItemInput!]!
+}
+
+input QuickPickSectionInput {
+  key: String!
+  label: String!
+  variantIds: [ID!]!
 }
 
 enum OrderStatus {
@@ -2021,6 +2061,7 @@ enum TransferStatus {
 type StockTransfer {
   id: ID!
   targetLocationId: ID!
+  usePreferredLocations: Boolean!
   status: TransferStatus!
   notes: String
   dispatchedAt: String
@@ -2035,6 +2076,7 @@ type StockTransferItem {
   id: ID!
   transferId: ID!
   sourceLocationId: ID!
+  destinationLocationId: ID
 
   """Null after the variant's product is hard-deleted — use the snapshot."""
   variantId: ID

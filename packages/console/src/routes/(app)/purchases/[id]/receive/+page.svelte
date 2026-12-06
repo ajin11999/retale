@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PreferredDestinationToggle from "$lib/components/locations/PreferredDestinationToggle.svelte";
   import NumericInput from "$lib/components/ui/numeric-input.svelte";
   import { CachePolicy, graphql } from "$houdini";
   import { page } from "$app/state";
@@ -32,6 +33,7 @@
         id
         date
         targetLocationId
+        usePreferredLocations
         targetLocation { id name }
         status
       }
@@ -64,7 +66,7 @@
       products(includeArchived: true) {
         id
         name
-        variants { id sku label }
+        variants { id sku label preferredLocationId }
       }
     }
   `);
@@ -72,13 +74,23 @@
   const StartReceivingCheck = graphql(`
     mutation ConsoleStartReceivingCheck(
       $purchaseId: ID!
-      $targetLocationId: ID!
+      $targetLocationId: ID
+      $usePreferredLocations: Boolean
     ) {
       startReceivingCheck(
         purchaseId: $purchaseId
         targetLocationId: $targetLocationId
+        usePreferredLocations: $usePreferredLocations
       ) {
         id
+      }
+    }
+  `);
+
+  const UpdateReceivingDestination = graphql(`
+    mutation ConsoleUpdateReceivingDestination($id: ID!, $targetLocationId: ID, $usePreferredLocations: Boolean!) {
+      updateDelivery(id: $id, targetLocationId: $targetLocationId, usePreferredLocations: $usePreferredLocations) {
+        id targetLocationId usePreferredLocations
       }
     }
   `);
@@ -140,10 +152,10 @@
   // Flat variant lookup so the lines grid can label by product name /
   // variant label (foreground) with only the machine SKU muted.
   const variantParts = $derived.by(() => {
-    const m = new Map<string, { name: string; sku: string; label: string | null }>();
+    const m = new Map<string, { name: string; sku: string; label: string | null; preferredLocationId: string | null }>();
     for (const p of products) {
       for (const v of p.variants) {
-        m.set(v.id, { name: p.name, sku: v.sku, label: v.label ?? null });
+        m.set(v.id, { name: p.name, sku: v.sku, label: v.label ?? null, preferredLocationId: v.preferredLocationId ?? null });
       }
     }
     return m;
@@ -168,11 +180,27 @@
 
   // ---- Start form ---------------------------------------------------------
   let startLocationId = $state("");
-  $effect(() => {
-    if (!startLocationId && locations.length > 0) {
-      startLocationId = locations[0].id;
+  let usePreferredLocations = $state(false);
+  let editingDestination = $state(false);
+
+  function editDestination() {
+    if (!draft) return;
+    startLocationId = draft.targetLocationId ?? "";
+    usePreferredLocations = draft.usePreferredLocations;
+    editingDestination = true;
+  }
+
+  async function saveDestination() {
+    if (!draft || (!startLocationId && !usePreferredLocations)) return;
+    if (await run(t("purchaseReceive.savedCheck"), () => UpdateReceivingDestination.mutate({
+      id: draft.id,
+      targetLocationId: startLocationId || null,
+      usePreferredLocations,
+    }))) {
+      editingDestination = false;
+      await refetch();
     }
-  });
+  }
 
   // ---- Per-line qty drafts ------------------------------------------------
   // Local edits to qty so the user can tab through fields without each
@@ -226,11 +254,12 @@
     });
 
   async function startCheck() {
-    if (!purchase || !startLocationId) return;
+    if (!purchase || (!startLocationId && !usePreferredLocations)) return;
     const ok = await run(t("purchaseReceive.savedCheck"), () =>
       StartReceivingCheck.mutate({
         purchaseId: purchase.id,
-        targetLocationId: startLocationId,
+        targetLocationId: startLocationId || null,
+        usePreferredLocations,
       }),
     );
     if (ok) await refetch();
@@ -479,18 +508,19 @@
         </p>
         <div class="flex items-end gap-2">
           <label class="space-y-1 w-56">
-            <span class="text-xs font-medium">{t("purchaseReceive.targetLocation")}</span>
+            <span class="text-xs font-medium">{t(usePreferredLocations ? "stockDestination.fallback" : "purchaseReceive.targetLocation")}</span>
             <Combobox
-              options={locationOptions}
+              options={usePreferredLocations ? [{ value: "", label: t("stockDestination.noFallback") }, ...locationOptions] : locationOptions}
               bind:value={startLocationId}
               placeholder={t("purchaseReceive.searchLocation")}
             />
           </label>
           <Button
-            disabled={busy || !startLocationId || locations.length === 0}
+            disabled={busy || (!startLocationId && !usePreferredLocations)}
             onclick={startCheck}>{t("purchaseReceive.startCheck")}</Button
           >
         </div>
+        <PreferredDestinationToggle bind:checked={usePreferredLocations} optionalFallback disabled={busy} />
         {#if locations.length === 0}
           <p class="text-xs text-destructive">
             {t("purchaseReceive.noActiveLocations")}
@@ -502,9 +532,14 @@
       <section class="space-y-3 rounded-lg border bg-card p-5">
         <div class="flex items-center justify-between">
           <h2 class="text-sm font-semibold">
-            {t("purchaseReceive.openCheck", { name: draft.targetLocation?.name ?? "—" })}
+            {t("purchaseReceive.openCheck", { name: draft.usePreferredLocations ? t("stockDestination.preferred") : draft.targetLocation?.name ?? "—" })}
           </h2>
           <div class="flex items-center gap-2">
+            {#if canDraft && !editingDestination}
+              <Button size="sm" variant="outline" disabled={busy} onclick={editDestination}>
+                {t("stockDestination.change")}
+              </Button>
+            {/if}
             <Button
               variant="outline"
               size="sm"
@@ -558,6 +593,22 @@
 
       <section class="space-y-3 rounded-lg border bg-card p-5">
         <h2 class="text-sm font-semibold">{t("purchaseReceive.lines", { count: lines.length })}</h2>
+        {#if editingDestination}
+          <div class="flex flex-wrap items-end gap-3 rounded border p-3">
+            <label class="space-y-1">
+              <span class="block text-xs font-medium">{t(usePreferredLocations ? "stockDestination.fallback" : "purchaseReceive.targetLocation")}</span>
+              <Combobox
+                options={usePreferredLocations ? [{ value: "", label: t("stockDestination.noFallback") }, ...locationOptions] : locationOptions}
+                bind:value={startLocationId}
+                placeholder={t("purchaseReceive.searchLocation")}
+              />
+            </label>
+            <PreferredDestinationToggle bind:checked={usePreferredLocations} optionalFallback disabled={busy} />
+            <Button size="sm" disabled={busy || (!startLocationId && !usePreferredLocations)} onclick={saveDestination}>{t("common.save")}</Button>
+            <Button size="sm" variant="ghost" disabled={busy} onclick={() => (editingDestination = false)}>{t("common.cancel")}</Button>
+          </div>
+        {/if}
+
         <table class="w-full text-sm">
           <thead class="border-b text-left text-muted-foreground">
             <tr>
@@ -586,6 +637,13 @@
                       l.purchaseItem.variantId,
                       l.purchaseItem.description,
                     )}
+                  {/if}
+                  {#if draft.usePreferredLocations && vp}
+                    <span class="block text-xs text-muted-foreground">
+                      {locationPaths.get(vp.preferredLocationId ?? "") ??
+                        locationPaths.get(draft.targetLocationId ?? "") ??
+                        t("stockDestination.missing")}
+                    </span>
                   {/if}
                 </td>
                 <td class="px-4 py-2 text-right tabular-nums">{l.qtyOrdered}</td>

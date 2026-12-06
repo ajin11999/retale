@@ -13,7 +13,7 @@ import {
   stockTransfers,
 } from "../db/schema/transfers.ts";
 import { db } from "../lib/db.ts";
-import { recordMovement } from "./stock-service.ts";
+import { activePreferredLocations, recordMovement } from "./stock-service.ts";
 
 export type TransferErrorCode =
   | "TRANSFER_NOT_FOUND"
@@ -104,11 +104,12 @@ export function listTransferItems(transferId: string): Promise<TransferItem[]> {
 export async function createTransfer(input: {
   targetLocationId: string;
   items?: { variantId: string; qty: number; sourceLocationId: string }[];
+  usePreferredLocations?: boolean;
   notes?: string | null;
   createdByUserId: string;
 }): Promise<Transfer> {
-  const items = input.items || [];
-  if (items.length === 0) throw new TransferError("EMPTY_TRANSFER");
+  if (input.items?.length === 0) throw new TransferError("EMPTY_TRANSFER");
+  const items = input.items ?? [];
 
   return db.transaction(async (tx) => {
     const loc = await tx.query.locations.findFirst({
@@ -117,7 +118,7 @@ export async function createTransfer(input: {
     if (!loc) throw new TransferError("LOCATION_NOT_FOUND", input.targetLocationId);
 
     for (const item of items) {
-      if (item.sourceLocationId === input.targetLocationId) {
+      if (!input.usePreferredLocations && item.sourceLocationId === input.targetLocationId) {
         throw new TransferError("SAME_LOCATION");
       }
       if (!Number.isInteger(item.qty) || item.qty <= 0) {
@@ -136,6 +137,7 @@ export async function createTransfer(input: {
     await tx.insert(stockTransfers).values({
       id: transferId,
       targetLocationId: input.targetLocationId,
+      usePreferredLocations: input.usePreferredLocations ?? false,
       notes: input.notes ?? null,
       createdByUserId: input.createdByUserId,
     });
@@ -174,13 +176,26 @@ async function moveLines(
   if (!items.length) throw new TransferError("EMPTY_TRANSFER");
   const type = direction === "out" ? "transfer_out" : "transfer_in";
   const sign = direction === "out" ? -1 : 1;
+  const preferences = transfer.usePreferredLocations
+    ? await activePreferredLocations(tx, items.flatMap(item => item.variantId ? [item.variantId] : []))
+    : new Map<string, string>();
+  if (direction === "in" && items.some(item => !item.variantId || !preferences.has(item.variantId))) {
+    const fallback = await tx.query.locations.findFirst({ where: eq(locations.id, transfer.targetLocationId) });
+    if (!fallback || fallback.archivedAt) {
+      throw new TransferError("LOCATION_NOT_FOUND", "The fallback location is archived or missing.");
+    }
+  }
   for (const item of items) {
-    const locationId = direction === "out" ? item.sourceLocationId : transfer.targetLocationId;
     // The variant may be gone (its product was hard-deleted) — the line keeps
     // its display snapshot, but no stock can move for it anymore.
     if (!item.variantId) {
       throw new TransferError("VARIANT_NOT_FOUND", `transfer line ${item.id} references a deleted variant`);
     }
+    const destination = preferences.get(item.variantId) ?? transfer.targetLocationId;
+    if (direction === "out" && destination === item.sourceLocationId) {
+      throw new TransferError("SAME_LOCATION", `${item.snapshotSku}: the destination matches the source.`);
+    }
+    const locationId = direction === "out" ? item.sourceLocationId : destination;
     await recordMovement(
       {
         variantId: item.variantId,
@@ -193,6 +208,10 @@ async function moveLines(
       },
       tx,
     );
+    if (direction === "in") {
+      await tx.update(stockTransferItems).set({ destinationLocationId: locationId })
+        .where(eq(stockTransferItems.id, item.id));
+    }
   }
 }
 
@@ -201,9 +220,7 @@ export async function dispatchTransfer(
   dispatchedByUserId: string,
 ): Promise<Transfer> {
   return db.transaction(async (tx) => {
-    const transfer = await tx.query.stockTransfers.findFirst({
-      where: eq(stockTransfers.id, id),
-    });
+    const [transfer] = await tx.select().from(stockTransfers).where(eq(stockTransfers.id, id)).for("update");
     if (!transfer) throw new TransferError("TRANSFER_NOT_FOUND");
     if (transferStatus(transfer) !== "draft") {
       throw new TransferError("NOT_DRAFT");
@@ -228,24 +245,19 @@ export async function dispatchTransfer(
 export async function receiveTransfer(
   id: string,
   receivedByUserId: string,
+  usePreferredLocations?: boolean | null,
 ): Promise<Transfer> {
   return db.transaction(async (tx) => {
-    const transfer = await tx.query.stockTransfers.findFirst({
-      where: eq(stockTransfers.id, id),
-    });
+    const [transfer] = await tx.select().from(stockTransfers).where(eq(stockTransfers.id, id)).for("update");
     if (!transfer) throw new TransferError("TRANSFER_NOT_FOUND");
     if (transferStatus(transfer) !== "in_transit") {
       throw new TransferError("NOT_IN_TRANSIT");
     }
-    await moveLines(
-      tx,
-      transfer,
-      "in",
-      receivedByUserId,
-    );
+    const routeToPreferences = usePreferredLocations ?? transfer.usePreferredLocations;
+    await moveLines(tx, { ...transfer, usePreferredLocations: routeToPreferences }, "in", receivedByUserId);
     await tx
       .update(stockTransfers)
-      .set({ receivedAt: new Date(), receivedByUserId })
+      .set({ receivedAt: new Date(), receivedByUserId, usePreferredLocations: routeToPreferences })
       .where(eq(stockTransfers.id, id));
     const row = await tx.query.stockTransfers.findFirst({
       where: eq(stockTransfers.id, id),
@@ -263,9 +275,7 @@ export async function cancelTransfer(
     throw new TransferError("INVALID_INPUT", "cancellation reason is required");
   }
   return db.transaction(async (tx) => {
-    const transfer = await tx.query.stockTransfers.findFirst({
-      where: eq(stockTransfers.id, id),
-    });
+    const [transfer] = await tx.select().from(stockTransfers).where(eq(stockTransfers.id, id)).for("update");
     if (!transfer) throw new TransferError("TRANSFER_NOT_FOUND");
     const status = transferStatus(transfer);
     if (status === "received") throw new TransferError("ALREADY_RECEIVED");
@@ -321,16 +331,14 @@ export async function addTransferItems(
   if (!items.length) throw new TransferError("EMPTY_TRANSFER");
   
   return db.transaction(async (tx) => {
-    const transfer = await tx.query.stockTransfers.findFirst({
-      where: eq(stockTransfers.id, id),
-    });
+    const [transfer] = await tx.select().from(stockTransfers).where(eq(stockTransfers.id, id)).for("update");
     if (!transfer) throw new TransferError("TRANSFER_NOT_FOUND");
     if (transferStatus(transfer) !== "draft") {
       throw new TransferError("NOT_DRAFT", "can only add items to a draft transfer");
     }
 
     for (const item of items) {
-      if (item.sourceLocationId === transfer.targetLocationId) {
+      if (!transfer.usePreferredLocations && item.sourceLocationId === transfer.targetLocationId) {
         throw new TransferError("SAME_LOCATION", "source and target must differ");
       }
       if (!Number.isInteger(item.qty) || item.qty <= 0) {
@@ -377,9 +385,7 @@ export async function removeTransferItem(
   itemId: string,
 ): Promise<Transfer> {
   return db.transaction(async (tx) => {
-    const transfer = await tx.query.stockTransfers.findFirst({
-      where: eq(stockTransfers.id, id),
-    });
+    const [transfer] = await tx.select().from(stockTransfers).where(eq(stockTransfers.id, id)).for("update");
     if (!transfer) throw new TransferError("TRANSFER_NOT_FOUND");
     if (transferStatus(transfer) !== "draft") {
       throw new TransferError("NOT_DRAFT", "can only remove items from a draft transfer");

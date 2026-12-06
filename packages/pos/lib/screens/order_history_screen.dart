@@ -509,6 +509,7 @@ class _ReturnScreenState extends State<ReturnScreen> {
   /// orderItemId -> units to return.
   final Map<String, int> _qty = {};
   String _refundMethod = 'cash';
+  bool _usePreferredLocations = false;
   bool _busy = false;
   String? _error;
 
@@ -562,6 +563,7 @@ class _ReturnScreenState extends State<ReturnScreen> {
           'posSessionId': widget.posSessionId,
           'items': items,
           'refundMethod': _refundMethod,
+          'usePreferredLocations': _usePreferredLocations,
         },
       );
       if (mounted) {
@@ -634,6 +636,18 @@ class _ReturnScreenState extends State<ReturnScreen> {
                   Text(_error!, style: const TextStyle(color: Colors.red)),
                 ],
                 const SizedBox(height: 12),
+                CheckboxListTile(
+                  title: const Text('Restock at preferred locations'),
+                  subtitle: const Text(
+                    'Items without a preferred location go to unlocated stock.',
+                  ),
+                  value: _usePreferredLocations,
+                  onChanged: _busy
+                      ? null
+                      : (value) => setState(
+                            () => _usePreferredLocations = value ?? false,
+                          ),
+                ),
                 FilledButton.icon(
                   icon: const Icon(Icons.assignment_return),
                   label: Text(

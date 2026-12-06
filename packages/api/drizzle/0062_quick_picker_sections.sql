@@ -1,0 +1,1 @@
+ALTER TABLE `quick_pick_groups` ADD `sections` json;

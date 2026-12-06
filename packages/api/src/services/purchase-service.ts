@@ -2031,6 +2031,7 @@ export async function repricePurchase(input: {
             date: arrSnap.delivery.date,
             biller: arrSnap.delivery.biller,
             targetLocationId: arrSnap.delivery.targetLocationId,
+            usePreferredLocations: arrSnap.delivery.usePreferredLocations,
             purchaseId: arrSnap.delivery.purchaseId,
             createdByUserId: actorUserId,
           },
@@ -2044,6 +2045,9 @@ export async function repricePurchase(input: {
           {
             acknowledgeUnmapped: true,
             acknowledgeZeroCost: false,
+            originalDestinations: new Map(oldReceiveMovements
+              .filter(movement => movement.refId === arrSnap.delivery.id)
+              .map(movement => [movement.variantId, movement.locationId])),
             reason: auditNote,
           },
           tx,

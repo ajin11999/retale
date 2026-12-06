@@ -22,6 +22,7 @@ import {
   varchar,
 } from "drizzle-orm/mysql-core";
 import { users } from "./auth.ts";
+import { locations } from "./locations.ts";
 import { trackingAccounts } from "./tracking.ts";
 import { vendors } from "./vendors.ts";
 import { money, timestamps, ulidPk, ulidRef } from "./_helpers.ts";
@@ -150,6 +151,7 @@ export const productVariants = mysqlTable(
       .notNull()
       .references(() => products.id, { onDelete: "cascade" }),
     interchangeGroupId: ulidRef().references(() => interchangeGroups.id, { onDelete: "set null" }),
+    preferredLocationId: ulidRef().references(() => locations.id, { onDelete: "set null" }),
     sku: varchar({ length: 64 }).notNull().unique(),
     barcode: varchar({ length: 64 }),
     label: varchar({ length: 200 }),
@@ -175,6 +177,7 @@ export const productVariants = mysqlTable(
   (t) => [
     index("product_variants_product_id_idx").on(t.productId),
     index("product_variants_barcode_idx").on(t.barcode),
+    index("product_variants_preferred_location_idx").on(t.preferredLocationId),
   ],
 );
 

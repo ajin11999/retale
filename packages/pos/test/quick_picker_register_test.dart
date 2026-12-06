@@ -78,6 +78,18 @@ Map<String, dynamic> _layout() => {
       'key': 'workshop-bolts',
       'labelEn': 'Workshop bolts',
       'labelId': 'Baut',
+      'sections': [
+        {
+          '__typename': 'QuickPickSection',
+          'label': 'Empty heading',
+          'variantIds': <String>[],
+        },
+        {
+          '__typename': 'QuickPickSection',
+          'label': 'Zinc bolts',
+          'variantIds': [_shortId],
+        },
+      ],
       'items': [_pick(_shortId, '25 mm', tileLabel: '   ')],
     },
     {
@@ -85,6 +97,7 @@ Map<String, dynamic> _layout() => {
       'key': 'top_daily',
       'labelEn': 'Top Daily',
       'labelId': 'Terlaris',
+      'sections': <Map<String, dynamic>>[],
       'items': [
         _pick(_longId, '30 mm', tileLabel: '  Long M6  '),
         _pick(_shortId, '25 mm'),
@@ -236,6 +249,13 @@ void main() {
     expect(tester.getRect(cartPane), cartBounds);
     await tester.tap(find.text('Workshop bolts'));
     await tester.pumpAndSettle();
+    final heading = find.text('Zinc bolts');
+    expect(heading, findsOneWidget);
+    expect(find.text('Empty heading'), findsNothing);
+    expect(
+      tester.getBottomLeft(heading).dy,
+      lessThan(tester.getTopLeft(shortTile).dy),
+    );
     expect(shortTile, findsOneWidget);
     expect(longTile, findsNothing);
     expect(find.text('Flange bolt · 25 mm'), findsWidgets);
@@ -331,7 +351,11 @@ void main() {
     tester,
   ) async {
     const cache = QuickPickerCache(endpoint: _endpoint, posId: _posId);
-    await cache.save(_layout());
+    final cachedLayout = _layout();
+    for (final group in cachedLayout['groups'] as List<Map<String, dynamic>>) {
+      group.remove('sections');
+    }
+    await cache.save(cachedLayout);
     expect(
       await const QuickPickerCache(endpoint: _endpoint, posId: 'other').load(),
       isNull,

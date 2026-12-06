@@ -23,7 +23,7 @@ import {
 } from "../db/schema/tracking.ts";
 import { db } from "../lib/db.ts";
 import { allocateProportional, isMoney, roundMoney } from "../lib/money.ts";
-import { modifyStock } from "./stock-service.ts";
+import { activePreferredLocations, modifyStock } from "./stock-service.ts";
 
 export type OrderErrorCode =
   | "ORDER_NOT_FOUND"
@@ -1364,6 +1364,7 @@ export async function createReturn(input: {
   posSessionId: string;
   items: ReturnItemInput[];
   refundMethod: "cash" | "store_credit";
+  usePreferredLocations?: boolean;
   createdByUserId: string;
 }): Promise<Order> {
   if (!input.items.length) throw new OrderError("NOTHING_TO_RETURN");
@@ -1477,6 +1478,9 @@ export async function createReturn(input: {
     });
     await tx.insert(orderItems).values(rows);
 
+    const preferences = input.usePreferredLocations
+      ? await activePreferredLocations(tx, rows.flatMap(row => row.variantId ? [row.variantId] : []))
+      : new Map<string, string>();
     // Add stock back for physical lines.
     for (const r of rows) {
       if (!r.variantId) continue;
@@ -1488,6 +1492,7 @@ export async function createReturn(input: {
         {
           variantId: r.variantId as string,
           type: "sale_return",
+          preferredLocationId: preferences.get(r.variantId),
           qtyDelta: -(r.qty as number),
           unitCost: r.snapshotCostMinor as number,
           refType: "order",

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PreferredDestinationToggle from "$lib/components/locations/PreferredDestinationToggle.svelte";
   import NumericInput from "$lib/components/ui/numeric-input.svelte";
   import { untrack } from "svelte";
   import { CachePolicy, graphql } from "$houdini";
@@ -16,8 +17,8 @@
 
   // Per-location count sheet — refetched whenever the location changes.
   graphql(`
-    query LocationStockLevels($locationId: ID) {
-      locationStockLevels(locationId: $locationId) {
+    query LocationStockLevels($locationId: ID, $usePreferredLocations: Boolean) {
+      locationStockLevels(locationId: $locationId, usePreferredLocations: $usePreferredLocations) {
         variantId
         productName
         sku
@@ -25,6 +26,8 @@
         barcode
         unit
         onHand
+        locationId
+        preferredLocationName
       }
     }
   `);
@@ -54,9 +57,10 @@
     mutation ConsoleBulkAdjustStock(
       $locationId: ID
       $reason: String!
+      $usePreferredLocations: Boolean
       $lines: [BulkStockCountInput!]!
     ) {
-      bulkAdjustStock(locationId: $locationId, reason: $reason, lines: $lines)
+      bulkAdjustStock(locationId: $locationId, usePreferredLocations: $usePreferredLocations, reason: $reason, lines: $lines)
     }
   `);
 
@@ -86,11 +90,13 @@
   // server load already fetched levels for this bucket. Null param → root.
   let locValue = $state(untrack(() => data.initialLocationId) ?? ROOT);
 
+  let usePreferredLocations = $state(false);
+
   async function changeLocation() {
     // NetworkOnly: switching buckets must reflect live on-hand, not a cached
     // list. The sync effect below reseeds the count inputs from the new rows.
     await Levels.fetch({
-      variables: { locationId: locValue || null },
+      variables: { locationId: locValue || null, usePreferredLocations },
       policy: CachePolicy.NetworkOnly,
     });
   }
@@ -116,9 +122,9 @@
   let syncedKey = $state("");
   $effect(() => {
     const key =
-      `${locValue}|` +
+      `${locValue}:${usePreferredLocations}|` +
       levels
-        .map((l) => `${l.variantId}:${l.onHand}`)
+        .map((l) => `${l.variantId}:${l.locationId}:${l.onHand}`)
         .join(",");
     if (key === syncedKey) return;
     syncedKey = key;
@@ -139,13 +145,15 @@
     barcode: string | null;
     unit: string;
     onHand: number;
+    locationId: string | null;
+    preferredLocationName: string | null;
   }
   const displayRows = $derived.by<DisplayRow[]>(() => {
     const out: DisplayRow[] = levels.map((l) => ({ ...l, onHand: l.onHand }));
     const seen = new Set(out.map((r) => r.variantId));
     for (const a of added) {
       if (!seen.has(a.variantId)) {
-        out.push({ ...a, onHand: 0 });
+        out.push({ ...a, onHand: 0, locationId: locValue || null, preferredLocationName: null });
         seen.add(a.variantId);
       }
     }
@@ -263,6 +271,7 @@
     const lines = changedRows.map((r) => ({
       variantId: r.variantId,
       countedQty: parseCount(counted[r.variantId]) as number,
+      expectedLocationId: r.locationId,
     }));
     if (lines.length === 0) return;
     busy = true;
@@ -270,6 +279,7 @@
     try {
       const res = await BulkAdjustStock.mutate({
         locationId: locValue || null,
+        usePreferredLocations,
         reason: reason.trim(),
         lines,
       });
@@ -279,7 +289,7 @@
       }
       const n = res.data?.bulkAdjustStock ?? 0;
       await Levels.fetch({
-        variables: { locationId: locValue || null },
+        variables: { locationId: locValue || null, usePreferredLocations },
         policy: CachePolicy.NetworkOnly,
       });
       reason = "";
@@ -307,7 +317,7 @@
       <label class="flex items-center gap-2 text-sm">
         <span class="text-muted-foreground">{t("common.location") || t("nav.locations")}</span>
         <div class="w-52">
-          <Select bind:value={locValue} onchange={changeLocation}>
+          <Select bind:value={locValue} onchange={changeLocation} disabled={busy || $Levels.fetching || changedRows.length > 0}>
             <option value={ROOT}>{t("stock.unlocatedRoot")}</option>
             {#each locations as l (l.id)}
               <option value={l.id}>{l.name}</option>
@@ -328,6 +338,10 @@
     </p>
   {/if}
 
+  <div onchange={changeLocation}>
+    <PreferredDestinationToggle bind:checked={usePreferredLocations} disabled={busy || $Levels.fetching || changedRows.length > 0} />
+  </div>
+
   <!-- Add-search ----------------------------------------------------------- -->
   <div class="relative max-w-md">
     <Input
@@ -337,7 +351,7 @@
     />
   </div>
 
-  {#if $Levels.fetching && levels.length === 0}
+  {#if $Levels.fetching}
     <p class="text-sm text-muted-foreground">{t("common.loading")}</p>
   {:else if $Levels.errors?.length}
     <p class="text-sm text-destructive">{$Levels.errors[0].message}</p>
@@ -363,6 +377,11 @@
             >
               <td class="px-4 py-2">
                 <span class="font-medium">{r.productName}</span>
+                {#if usePreferredLocations}
+                  <span class="block text-xs text-muted-foreground">
+                    {r.preferredLocationName ?? locations.find(location => location.id === locValue)?.name ?? t("stock.unlocatedRoot")}
+                  </span>
+                {/if}
                 {#if r.label}
                   <span class="ml-1 text-xs text-muted-foreground">{r.label}</span>
                 {/if}

@@ -16,6 +16,7 @@
       stockTransfers(limit: 100) {
         id
         targetLocationId
+        usePreferredLocations
         status
         createdAt
         items {
@@ -100,7 +101,7 @@
                   class="font-medium text-primary hover:underline"
                 >
                   {formatSources(tr.items)} →
-                  {locationName(tr.targetLocationId)}
+                  {tr.usePreferredLocations ? t("stockDestination.preferred") : locationName(tr.targetLocationId)}
                 </a>
               </td>
               <td class="px-4 py-2 text-right">{tr.items.length}</td>

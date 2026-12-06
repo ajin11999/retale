@@ -111,6 +111,7 @@ class Ops {
         posId
         groups {
           key labelEn labelId
+          sections { label variantIds }
           items {
             variantId displayStyle tileLabel
             variant { productName label priceMinor thumbnailUrl }
@@ -195,13 +196,15 @@ class Ops {
       \$originalOrderId: ID!,
       \$posSessionId: ID!,
       \$items: [ReturnItemInput!]!,
-      \$refundMethod: RefundMethod!
+      \$refundMethod: RefundMethod!,
+      \$usePreferredLocations: Boolean
     ) {
       createReturn(
         originalOrderId: \$originalOrderId,
         posSessionId: \$posSessionId,
         items: \$items,
-        refundMethod: \$refundMethod
+        refundMethod: \$refundMethod,
+        usePreferredLocations: \$usePreferredLocations
       ) {
         id displayNumber totalMinor
       }

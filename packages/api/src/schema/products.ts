@@ -60,6 +60,15 @@ export const typeDefs = /* GraphQL */ `
     "The parent product."
     product: Product!
     interchangeGroupId: ID
+    preferredLocationId: ID
+  }
+
+  type LocationVariantOption {
+    id: ID!
+    productName: String!
+    label: String
+    sku: String!
+    preferredLocationId: ID
   }
 
   "One component of a bundle: a variant and how many units the bundle holds."
@@ -114,6 +123,7 @@ export const typeDefs = /* GraphQL */ `
     costMinor: Float
     sortOrder: Int
     interchangeGroupId: ID
+    preferredLocationId: ID
   }
 
   input PriceTierInput {
@@ -132,6 +142,7 @@ export const typeDefs = /* GraphQL */ `
     products(search: String, includeArchived: Boolean): [Product!]!
     product(id: ID!): Product
     searchVariants(search: String!, limit: Int): [ProductVariant!]!
+    locationVariantOptions(locationId: ID, search: String, limit: Int, offset: Int): [LocationVariantOption!]!
   }
 
   extend type Mutation {
@@ -203,6 +214,7 @@ export const typeDefs = /* GraphQL */ `
       costMinor: Float
       sortOrder: Int
       interchangeGroupId: ID
+      preferredLocationId: ID
     ): ProductVariant!
     deleteVariant(id: ID!): Boolean!
     setPriceTiers(variantId: ID!, tiers: [PriceTierInput!]!): [PriceTier!]!
@@ -258,6 +270,14 @@ export const resolvers = {
   },
 
   Query: {
+    locationVariantOptions: async (
+      _: unknown,
+      args: products.LocationVariantFilters,
+      ctx: GraphQLContext,
+    ) => {
+      await requirePermission(ctx, "location.edit");
+      return products.locationVariantOptions(args);
+    },
     categories: async (_: unknown, __: unknown, ctx: GraphQLContext) => {
       await requirePermission(ctx, "product.edit");
       return products.listCategories();
@@ -397,8 +417,11 @@ export const resolvers = {
       }
     },
 
-    createProduct: async (_: unknown, args: Record<string, unknown>, ctx: GraphQLContext) => {
+    createProduct: async (_: unknown, args: Record<string, unknown> & { variants: products.VariantInput[] }, ctx: GraphQLContext) => {
       const viewer = await requirePermission(ctx, "product.create");
+      if (args.variants.some(variant => variant.preferredLocationId != null)) {
+        await requirePermission(ctx, "product.edit");
+      }
       try {
         return await products.createProduct({
           ...args,

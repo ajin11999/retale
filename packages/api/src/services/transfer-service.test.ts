@@ -309,3 +309,27 @@ describe("snapshots and product hard-delete", () => {
     );
   });
 });
+
+test("a receiver can redirect variants independently and retains their destinations", async () => {
+  const preferred = ulid();
+  await db.insert(locations).values({ id: preferred, name: "Shelf" });
+  const a = await seedVariant(12);
+  const b = await seedVariant(9);
+  await db.update(productVariants).set({ preferredLocationId: preferred }).where(eq(productVariants.id, a));
+
+  const transfer = await createTransfer({
+    targetLocationId: targetId,
+    createdByUserId: userId,
+    items: [
+      { variantId: a, qty: 2, sourceLocationId: sourceId },
+      { variantId: b, qty: 3, sourceLocationId: sourceId },
+    ],
+  });
+  await dispatchTransfer(transfer.id, userId);
+  await receiveTransfer(transfer.id, userId, true);
+
+  expect(await stockAt(a, preferred)).toBe(2);
+  expect(await stockAt(a, targetId)).toBe(0);
+  expect(await stockAt(b, targetId)).toBe(3);
+  expect((await listTransferItems(transfer.id)).find(item => item.variantId === a)?.destinationLocationId).toBe(preferred);
+});

@@ -3,7 +3,8 @@
   import { CachePolicy, graphql } from "$houdini";
   import { page } from "$app/state";
   import { goto } from "$app/navigation";
-  import { Archive, ArchiveRestore, Boxes, Pencil, Trash2 } from "@lucide/svelte";
+  import LocationGrid from "$lib/components/locations/LocationGrid.svelte";
+  import { Archive, ArchiveRestore, Boxes, List, Map as MapIcon, Pencil, Trash2 } from "@lucide/svelte";
   import IconButton from "$lib/components/ui/icon-button.svelte";
   import type { Viewer } from "../+layout.server";
   import Badge from "$lib/components/ui/badge.svelte";
@@ -28,6 +29,9 @@
         notes
         sortOrder
         archivedAt
+        gridCells
+        gridColor
+        gridRevision
       }
     }
   `);
@@ -39,6 +43,8 @@
       $code: String
       $notes: String
       $sortOrder: Int
+      $gridCells: [[Int!]!]
+      $gridColor: String
     ) {
       createLocation(
         name: $name
@@ -46,6 +52,8 @@
         code: $code
         notes: $notes
         sortOrder: $sortOrder
+        gridCells: $gridCells
+        gridColor: $gridColor
       ) {
         id
       }
@@ -60,6 +68,9 @@
       $code: String
       $notes: String
       $sortOrder: Int
+      $gridCells: [[Int!]!]
+      $gridColor: String
+      $expectedGridRevision: Int
     ) {
       updateLocation(
         id: $id
@@ -68,6 +79,9 @@
         code: $code
         notes: $notes
         sortOrder: $sortOrder
+        gridCells: $gridCells
+        gridColor: $gridColor
+        expectedGridRevision: $expectedGridRevision
       ) {
         id
         name
@@ -75,6 +89,9 @@
         code
         notes
         sortOrder
+        gridCells
+        gridColor
+        gridRevision
       }
     }
   `);
@@ -106,6 +123,37 @@
   const canArchive = $derived(has("location.archive"));
   const canHardDelete = $derived(has("location.hard_delete"));
   const canViewStock = $derived(has("stock.adjust"));
+
+  const mapView = $derived(page.url.searchParams.get("view") === "map");
+  const canAssign = $derived(has("product.edit"));
+  let needsRefresh = $state(false);
+  async function refreshMap() {
+    try {
+      const result = await LocationList.fetch({ policy: CachePolicy.NetworkOnly });
+      needsRefresh = !!result.errors?.length;
+    } catch {
+      needsRefresh = true;
+    }
+  }
+
+  async function saveMapLocation(input: {
+    id?: string; name?: string; parentId: string | null;
+    gridColor: string; gridCells: number[][]; expectedGridRevision?: number;
+  }): Promise<string> {
+    const { id, expectedGridRevision, ...placement } = input;
+    const result = id
+      ? await UpdateLocation.mutate({ id, ...placement, expectedGridRevision })
+      : await CreateLocation.mutate({ ...placement, name: placement.name ?? "" });
+    if (result.errors?.length) {
+      if (id) await refreshMap();
+      throw new Error(result.errors[0].message);
+    }
+    const row = result.data && ("updateLocation" in result.data ? result.data.updateLocation : result.data.createLocation);
+    if (!row) throw new Error(t("locations.noSaveResult"));
+    // A committed create must never be retried as a new location if the subsequent read fails.
+    await refreshMap();
+    return row.id;
+  }
 
   // ---- Hierarchy ordering --------------------------------------------------
   // Flatten the self-referential forest into a depth-tagged, parent-before-
@@ -330,8 +378,15 @@
 <svelte:head><title>{t("locations.pageTitle")}</title></svelte:head>
 
 <div class="space-y-4">
-  <div class="flex items-center justify-between gap-3">
-    <h1 class="text-xl font-semibold">{t("locations.title")}</h1>
+  <div class="flex flex-wrap items-center justify-between gap-3">
+    <div class="flex items-center gap-4">
+      <h1 class="text-xl font-semibold">{t("locations.title")}</h1>
+      <nav class="inline-flex gap-1 rounded-md border bg-muted/40 p-1" aria-label={t("locations.title")}>
+        <a href="?view=list" aria-current={!mapView ? "page" : undefined} class="inline-flex items-center gap-1.5 rounded px-2 py-1 text-sm" class:bg-background={!mapView} class:shadow-sm={!mapView}><List class="size-4" />{t("locations.listView")}</a>
+        <a href="?view=map" aria-current={mapView ? "page" : undefined} class="inline-flex items-center gap-1.5 rounded px-2 py-1 text-sm" class:bg-background={mapView} class:shadow-sm={mapView}><MapIcon class="size-4" />{t("locations.mapView")}</a>
+      </nav>
+    </div>
+    {#if !mapView}
     <div class="flex items-center gap-2">
       <div class="w-64">
         <Input
@@ -344,8 +399,22 @@
         {t("locations.newLocation")}
       </Button>
     </div>
+    {/if}
   </div>
 
+  {#if mapView}
+    {#if needsRefresh}
+      <div class="flex items-center gap-3 rounded-md border p-2 text-sm" role="status">
+        {t("locations.refreshFailed")} <Button size="sm" variant="outline" onclick={refreshMap}>{t("locations.retry")}</Button>
+      </div>
+    {/if}
+    {#if $LocationList.errors?.length && !$LocationList.data}
+      <p class="text-sm text-destructive" role="alert">{$LocationList.errors[0].message}</p>
+      <Button size="sm" variant="outline" onclick={refreshMap}>{t("locations.retry")}</Button>
+    {:else}
+      <LocationGrid {locations} {canCreate} {canEdit} {canAssign} saveLocation={saveMapLocation} />
+    {/if}
+  {:else}
   {#if feedback}
     <p class="text-sm {feedback.ok ? 'text-emerald-700' : 'text-destructive'}">
       {feedback.text}
@@ -506,5 +575,6 @@
       </p>
       <Pagination bind:page={pageNumber} {pageSize} totalItems={visibleTree.length} />
     </div>
+  {/if}
   {/if}
 </div>

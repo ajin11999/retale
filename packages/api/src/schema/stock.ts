@@ -54,12 +54,15 @@ export const typeDefs = /* GraphQL */ `
     unit: VariantUnit!
     qtyDecimals: Int!
     onHand: Float!
+    locationId: ID
+    preferredLocationName: String
   }
 
   "One line of a bulk count: a variant and its counted on-hand at the location."
   input BulkStockCountInput {
     variantId: ID!
     countedQty: Float!
+    expectedLocationId: ID
   }
 
   extend type ProductVariant {
@@ -71,7 +74,7 @@ export const typeDefs = /* GraphQL */ `
     variantStock(variantId: ID!): [StockLocation!]!
     variantStockMovements(variantId: ID!, limit: Int): [StockMovement!]!
     "Every variant holding stock at a location (locationId null = unlocated root)."
-    locationStockLevels(locationId: ID): [LocationStockLevel!]!
+    locationStockLevels(locationId: ID, usePreferredLocations: Boolean): [LocationStockLevel!]!
   }
 
   extend type Mutation {
@@ -84,7 +87,7 @@ export const typeDefs = /* GraphQL */ `
     transaction (locationId null = unlocated root). Returns the number of lines
     that differed from the current on-hand and were adjusted.
     """
-    bulkAdjustStock(locationId: ID, reason: String!, lines: [BulkStockCountInput!]!): Int!
+    bulkAdjustStock(locationId: ID, usePreferredLocations: Boolean, reason: String!, lines: [BulkStockCountInput!]!): Int!
   }
 `;
 
@@ -134,11 +137,11 @@ export const resolvers = {
     },
     locationStockLevels: async (
       _: unknown,
-      args: { locationId?: string | null },
+      args: { locationId?: string | null; usePreferredLocations?: boolean | null },
       ctx: GraphQLContext,
     ) => {
       await requirePermission(ctx, "stock.adjust");
-      return stock.getLocationStockLevels(args.locationId ?? null);
+      return stock.getLocationStockLevels(args.locationId ?? null, args.usePreferredLocations ?? false);
     },
   },
 
@@ -183,7 +186,8 @@ export const resolvers = {
       args: {
         locationId?: string | null;
         reason: string;
-        lines: { variantId: string; countedQty: number }[];
+        usePreferredLocations?: boolean | null;
+        lines: stock.BulkCountLine[];
       },
       ctx: GraphQLContext,
     ) => {
@@ -192,6 +196,7 @@ export const resolvers = {
         return await stock.bulkAdjustStock({
           locationId: args.locationId ?? null,
           reason: args.reason,
+          usePreferredLocations: args.usePreferredLocations ?? false,
           lines: args.lines,
           createdByUserId: viewer.userId,
         });

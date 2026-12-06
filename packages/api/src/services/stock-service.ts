@@ -6,8 +6,9 @@
 // Money is integer minor units; qty is an integer count of the variant's
 // smallest unit. See docs/design-decisions.md → "Cost accounting".
 
-import { and, asc, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { ulid } from "ulid";
+import { locations } from "../db/schema/locations.ts";
 import { products, productVariants } from "../db/schema/products.ts";
 import {
   STOCK_MOVEMENT_TYPES,
@@ -24,6 +25,20 @@ export type RefType = (typeof STOCK_REF_TYPES)[number];
 /** A drizzle transaction handle; structurally a subset of `db`. */
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 type Exec = typeof db | Tx;
+
+/** Resolve the active preferences in one query. Callers provide their own fallback. */
+export async function activePreferredLocations(
+  exec: Exec,
+  variantIds: Iterable<string>,
+): Promise<Map<string, string>> {
+  const ids = [...new Set(variantIds)];
+  if (!ids.length) return new Map();
+  const rows = await exec.select({ variantId: productVariants.id, locationId: locations.id })
+    .from(productVariants)
+    .innerJoin(locations, eq(locations.id, productVariants.preferredLocationId))
+    .where(and(inArray(productVariants.id, ids), isNull(locations.archivedAt)));
+  return new Map(rows.map(({ variantId, locationId }) => [variantId, locationId]));
+}
 
 /** Movement types that recompute the variant's weighted-average `cost_minor`. */
 const COST_AFFECTING: ReadonlySet<MovementType> = new Set([
@@ -314,6 +329,8 @@ export interface LocationStockLevel {
   unit: string;
   qtyDecimals: number;
   onHand: number;
+  locationId: string | null;
+  preferredLocationName: string | null;
 }
 
 /**
@@ -322,7 +339,34 @@ export interface LocationStockLevel {
  * editor's per-location count sheet. Rows exist wherever stock ever moved, so
  * a zero row may appear — that is intentional (confirm-the-zero during a count).
  */
-export function getLocationStockLevels(locationId: string | null): Promise<LocationStockLevel[]> {
+export function getLocationStockLevels(
+  locationId: string | null,
+  usePreferredLocations = false,
+): Promise<LocationStockLevel[]> {
+  if (usePreferredLocations) {
+    const destination = sql<string | null>`coalesce(${locations.id}, ${locationId})`;
+    return db.select({
+      variantId: productVariants.id,
+      productId: products.id,
+      productName: products.name,
+      sku: productVariants.sku,
+      label: productVariants.label,
+      barcode: productVariants.barcode,
+      unit: productVariants.unit,
+      qtyDecimals: productVariants.qtyDecimals,
+      onHand: sql<number>`coalesce(${stockLocations.qty}, 0)`.mapWith(Number),
+      locationId: destination,
+      preferredLocationName: locations.name,
+    }).from(productVariants)
+      .innerJoin(products, eq(productVariants.productId, products.id))
+      .leftJoin(locations, and(eq(locations.id, productVariants.preferredLocationId), isNull(locations.archivedAt)))
+      .leftJoin(stockLocations, and(
+        eq(stockLocations.variantId, productVariants.id),
+        sql`${stockLocations.locationId} <=> ${destination}`,
+      ))
+      .where(and(eq(products.kind, "physical"), or(isNotNull(locations.id), isNotNull(stockLocations.id))))
+      .orderBy(asc(products.name), asc(productVariants.sku));
+  }
   return db
     .select({
       variantId: productVariants.id,
@@ -334,6 +378,8 @@ export function getLocationStockLevels(locationId: string | null): Promise<Locat
       unit: productVariants.unit,
       qtyDecimals: productVariants.qtyDecimals,
       onHand: stockLocations.qty,
+      locationId: stockLocations.locationId,
+      preferredLocationName: sql<null>`null`,
     })
     .from(stockLocations)
     .innerJoin(productVariants, eq(stockLocations.variantId, productVariants.id))
@@ -350,6 +396,7 @@ export interface BulkCountLine {
   variantId: string;
   /** The counted on-hand quantity at the location, in the variant's smallest unit. */
   countedQty: number;
+  expectedLocationId?: string | null;
 }
 
 /**
@@ -361,17 +408,25 @@ export interface BulkCountLine {
 export function bulkAdjustStock(input: {
   locationId?: string | null;
   reason: string;
+  usePreferredLocations?: boolean;
   lines: BulkCountLine[];
   createdByUserId: string;
 }): Promise<number> {
   const reason = input.reason.trim();
   if (!reason) throw new StockError("INVALID_INPUT", "a reason is required");
-  const locationId = input.locationId ?? null;
+  const fallback = input.locationId ?? null;
   return db.transaction(async (tx) => {
+    const preferences = input.usePreferredLocations
+      ? await activePreferredLocations(tx, input.lines.map(line => line.variantId))
+      : new Map<string, string>();
     let adjusted = 0;
     for (const line of input.lines) {
       if (!Number.isFinite(line.countedQty) || line.countedQty < 0) {
         throw new StockError("INVALID_INPUT", "counted quantity must be a non-negative number");
+      }
+      const locationId = preferences.get(line.variantId) ?? fallback;
+      if (input.usePreferredLocations && line.expectedLocationId !== locationId) {
+        throw new StockError("INVALID_INPUT", "A preferred location changed. Reload the count sheet before applying counts.");
       }
       const counted = Math.round(line.countedQty);
       const existing = await tx

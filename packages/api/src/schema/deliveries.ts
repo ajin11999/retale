@@ -28,6 +28,7 @@ export const typeDefs = /* GraphQL */ `
     biller: String
     "Where stock lands on commit. Always null for a transit delivery."
     targetLocationId: ID
+    usePreferredLocations: Boolean!
     targetLocation: Location
     "Set when this delivery is a receiving check tied to a single purchase."
     purchaseId: ID
@@ -90,6 +91,7 @@ export const typeDefs = /* GraphQL */ `
       date: String!
       biller: String
       targetLocationId: ID
+      usePreferredLocations: Boolean
       kind: DeliveryKind
     ): PurchaseDelivery!
     updateDelivery(
@@ -97,6 +99,7 @@ export const typeDefs = /* GraphQL */ `
       date: String
       biller: String
       targetLocationId: ID
+      usePreferredLocations: Boolean
     ): PurchaseDelivery!
     "Discard a draft delivery and its cost tree."
     deleteDelivery(id: ID!): Boolean!
@@ -202,6 +205,7 @@ export const resolvers = {
         date: string;
         biller?: string | null;
         targetLocationId?: string | null;
+        usePreferredLocations?: boolean | null;
         kind?: DeliveryRow["kind"] | null;
       },
       ctx: GraphQLContext,
@@ -213,6 +217,7 @@ export const resolvers = {
           date: args.date,
           biller: args.biller ?? null,
           targetLocationId: args.targetLocationId ?? null,
+          usePreferredLocations: args.usePreferredLocations ?? false,
           createdByUserId: viewer.userId,
         });
       } catch (e) {

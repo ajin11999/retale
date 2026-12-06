@@ -17,6 +17,7 @@ import { purchaseItems, purchases } from "../db/schema/purchases.ts";
 import { stockMovements } from "../db/schema/stock.ts";
 import { vendors } from "../db/schema/vendors.ts";
 import { db } from "../lib/db.ts";
+import { cancelDelivery } from "./delivery-service.ts";
 import { setVendorVariantCode } from "./vendor-variant-code-service.ts";
 import {
   commitReceivingCheck,
@@ -424,4 +425,32 @@ describe("stagedQtyByPurchase", () => {
   test("returns an empty map for an empty input", async () => {
     await expect(stagedQtyByPurchase([])).resolves.toEqual(new Map());
   });
+});
+
+test("a preferred-location check receives independently and reverses the original destinations", async () => {
+  const first = await seedLocation();
+  const second = await seedLocation();
+  const a = await seedVariant();
+  const b = await seedVariant();
+  await db.update(productVariants).set({ preferredLocationId: first }).where(eq(productVariants.id, a));
+  const purchaseId = await seedPurchase();
+  const aLine = await addItem({ purchaseId, variantId: a, qtyOrdered: 2, unitCostMinor: 100 });
+  const bLine = await addItem({ purchaseId, variantId: b, qtyOrdered: 3, unitCostMinor: 100 });
+
+  const check = await startReceivingCheck({ purchaseId, usePreferredLocations: true, userId });
+  expect(check.usePreferredLocations).toBe(true);
+  expect(check.targetLocationId).toBeNull();
+  await setReceivingCheckLine({ deliveryId: check.id, purchaseItemId: aLine, qty: 2 });
+  await setReceivingCheckLine({ deliveryId: check.id, purchaseItemId: bLine, qty: 3 });
+  await expect(commitReceivingCheck(check.id, userId)).rejects.toThrow("choose a fallback location");
+  expect((await getVariant(a))?.totalQty).toBe(0);
+
+  await db.update(productVariants).set({ preferredLocationId: second }).where(eq(productVariants.id, b));
+  await commitReceivingCheck(check.id, userId);
+  await db.update(productVariants).set({ preferredLocationId: first }).where(eq(productVariants.id, b));
+  await cancelDelivery(check.id, userId);
+  const movements = await db.select().from(stockMovements).where(eq(stockMovements.refId, check.id));
+  expect(movements.map(m => [m.variantId, m.locationId, m.qtyDelta])).toEqual([
+    [a, first, 2], [b, second, 3], [a, first, -2], [b, second, -3],
+  ]);
 });

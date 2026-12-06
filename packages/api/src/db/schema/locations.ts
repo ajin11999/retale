@@ -6,8 +6,10 @@
 import { relations } from "drizzle-orm";
 import {
   type AnyMySqlColumn,
+  customType,
   index,
   int,
+  mysqlEnum,
   mysqlTable,
   text,
   timestamp,
@@ -15,6 +17,16 @@ import {
 } from "drizzle-orm/mysql-core";
 import { users } from "./auth.ts";
 import { timestamps, ulidPk, ulidRef } from "./_helpers.ts";
+
+export const LOCATION_GRID_COLORS = ["blue", "teal", "amber", "violet", "rose", "gray"] as const;
+export type LocationGridCell = [number, number];
+
+// MariaDB returns its JSON columns as strings; MySQL may decode them itself.
+const gridFootprint = customType<{ data: LocationGridCell[]; driverData: string | LocationGridCell[] }>({
+  dataType: () => "json",
+  toDriver: (cells) => JSON.stringify(cells),
+  fromDriver: (value) => typeof value === "string" ? JSON.parse(value) : value,
+});
 
 /**
  * Forest hierarchy: `parentId IS NULL` marks a root, and many roots are
@@ -31,6 +43,9 @@ export const locations = mysqlTable(
     name: varchar({ length: 200 }).notNull(),
     code: varchar({ length: 32 }),
     notes: text(),
+    gridCells: gridFootprint(),
+    gridColor: mysqlEnum(LOCATION_GRID_COLORS).notNull().default("blue"),
+    gridRevision: int().notNull().default(0),
     archivedAt: timestamp(),
     sortOrder: int().notNull().default(0),
     createdByUserId: ulidRef().references(() => users.id),

@@ -194,6 +194,7 @@ export const typeDefs = /* GraphQL */ `
       posSessionId: ID!
       items: [ReturnItemInput!]!
       refundMethod: RefundMethod!
+      usePreferredLocations: Boolean
     ): Order!
   }
 `;
@@ -501,6 +502,7 @@ export const resolvers = {
         posSessionId: string;
         items: orders.ReturnItemInput[];
         refundMethod: "cash" | "store_credit";
+        usePreferredLocations?: boolean | null;
       },
       ctx: GraphQLContext,
     ) => {
@@ -511,6 +513,7 @@ export const resolvers = {
           posSessionId: args.posSessionId,
           items: args.items,
           refundMethod: args.refundMethod,
+          usePreferredLocations: args.usePreferredLocations ?? false,
           createdByUserId: viewer.userId,
         });
       } catch (e) {

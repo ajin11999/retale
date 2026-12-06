@@ -6,7 +6,7 @@
 // rows) — see services/transfer-service.ts.
 
 import { relations } from "drizzle-orm";
-import { bigint, index, mysqlTable, timestamp, varchar } from "drizzle-orm/mysql-core";
+import { bigint, boolean, index, mysqlTable, timestamp, varchar } from "drizzle-orm/mysql-core";
 import { users } from "./auth.ts";
 import { locations } from "./locations.ts";
 import { productVariants } from "./products.ts";
@@ -25,6 +25,7 @@ export const stockTransfers = mysqlTable(
     targetLocationId: ulidRef()
       .notNull()
       .references(() => locations.id, { onDelete: "restrict" }),
+    usePreferredLocations: boolean().notNull().default(false),
     notes: varchar({ length: 500 }),
     dispatchedAt: timestamp(),
     receivedAt: timestamp(),
@@ -57,6 +58,7 @@ export const stockTransferItems = mysqlTable(
     sourceLocationId: ulidRef()
       .notNull()
       .references(() => locations.id, { onDelete: "restrict" }),
+    destinationLocationId: ulidRef().references(() => locations.id, { onDelete: "restrict" }),
     qty: bigint({ mode: "number" }).notNull(),
     // Immutable display snapshot taken when the line is created.
     snapshotSku: varchar({ length: 64 }).notNull(),

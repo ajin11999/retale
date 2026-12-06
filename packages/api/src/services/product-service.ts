@@ -5,6 +5,7 @@
 
 import { and, eq, inArray, isNull, like, ne, or, getTableColumns } from "drizzle-orm";
 import { ulid } from "ulid";
+import { locations } from "../db/schema/locations.ts";
 import {
   bundleComponents,
   interchangeGroups,
@@ -43,6 +44,7 @@ type Category = typeof productCategories.$inferSelect;
 type InterchangeGroup = typeof interchangeGroups.$inferSelect;
 type Product = typeof products.$inferSelect;
 type Variant = typeof productVariants.$inferSelect;
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 export interface ProductWithVariants extends Product {
   variants: Variant[];
@@ -237,6 +239,7 @@ export interface VariantInput {
   costMinor?: number;
   sortOrder?: number;
   interchangeGroupId?: string | null;
+  preferredLocationId?: string | null;
 }
 
 async function loadProductRow(id: string): Promise<Product> {
@@ -277,7 +280,7 @@ export async function listProducts(opts: {
     .where(filters.length ? and(...filters) : undefined);
 }
 
-export async function searchVariants(search: string, limitCount: number = 50): Promise<Variant[]> {
+function variantSearchFilters(search: string) {
   const filters = [];
   for (const token of search.trim().toLowerCase().split(/\s+/)) {
     if (token) {
@@ -291,12 +294,56 @@ export async function searchVariants(search: string, limitCount: number = 50): P
     }
   }
 
+  return filters;
+}
+
+export async function searchVariants(search: string, limitCount: number = 50): Promise<Variant[]> {
   return db
     .select(getTableColumns(productVariants))
     .from(productVariants)
     .innerJoin(products, eq(productVariants.productId, products.id))
-    .where(filters.length ? and(isNull(products.archivedAt), ...filters) : isNull(products.archivedAt))
+    .where(and(isNull(products.archivedAt), ...variantSearchFilters(search)))
     .limit(limitCount);
+}
+
+export interface LocationVariantFilters {
+  locationId?: string | null;
+  search?: string | null;
+  limit?: number | null;
+  offset?: number | null;
+}
+
+export function locationVariantOptions(filters: LocationVariantFilters) {
+  // A location's list includes all direct assignments, even for archived products.
+  // The unscoped picker offers active products for new assignments.
+  const scope = filters.locationId == null
+    ? isNull(products.archivedAt)
+    : eq(productVariants.preferredLocationId, filters.locationId);
+  return db.select({
+    id: productVariants.id,
+    productName: products.name,
+    label: productVariants.label,
+    sku: productVariants.sku,
+    preferredLocationId: productVariants.preferredLocationId,
+  })
+    .from(productVariants)
+    .innerJoin(products, eq(productVariants.productId, products.id))
+    .where(and(scope, ...variantSearchFilters(filters.search ?? "")))
+    .orderBy(products.name, productVariants.sortOrder, productVariants.id)
+    .limit(Math.max(0, Math.min(filters.limit ?? 50, 100)))
+    .offset(Math.max(0, filters.offset ?? 0));
+}
+
+async function assertPreferredLocations(tx: Tx, ids: (string | null | undefined)[]) {
+  const targets = [...new Set(ids.filter((id): id is string => id != null))];
+  if (!targets.length) return;
+  const rows = await tx.select({ id: locations.id })
+    .from(locations)
+    .where(and(inArray(locations.id, targets), isNull(locations.archivedAt)))
+    .for("update");
+  if (rows.length !== targets.length) {
+    throw new ProductError("INVALID_INPUT", "Preferred location must be an active location");
+  }
 }
 
 function buildVariantRow(productId: string, v: VariantInput) {
@@ -314,6 +361,7 @@ function buildVariantRow(productId: string, v: VariantInput) {
     costMinor: v.costMinor ?? 0,
     sortOrder: v.sortOrder ?? 0,
     interchangeGroupId: v.interchangeGroupId ?? null,
+    preferredLocationId: v.preferredLocationId ?? null,
   };
 }
 
@@ -352,6 +400,7 @@ export async function createProduct(input: {
 
   try {
     await db.transaction(async (tx) => {
+      await assertPreferredLocations(tx, variantRows.map(row => row.preferredLocationId));
       await tx.insert(products).values({
         id: productId,
         name: input.name,
@@ -621,7 +670,10 @@ export async function addVariant(
   await loadProductRow(productId);
   const row = buildVariantRow(productId, input);
   try {
-    await db.insert(productVariants).values(row);
+    await db.transaction(async (tx) => {
+      await assertPreferredLocations(tx, [row.preferredLocationId]);
+      await tx.insert(productVariants).values(row);
+    });
   } catch (e) {
     throw translateDbError(e);
   }
@@ -655,27 +707,34 @@ export async function updateVariant(
     costMinor?: number;
     sortOrder?: number;
     interchangeGroupId?: string | null;
+    preferredLocationId?: string | null;
   },
 ): Promise<Variant> {
-  await loadVariant(id);
   assertNonNegative("priceMinor", patch.priceMinor);
   assertNonNegative("costMinor", patch.costMinor);
+  if (Object.values(patch).every(value => value === undefined)) return loadVariant(id);
 
   try {
-    await db
-      .update(productVariants)
-      .set({
-        ...(patch.sku !== undefined && { sku: patch.sku }),
-        ...(patch.barcode !== undefined && { barcode: patch.barcode }),
-        ...(patch.label !== undefined && { label: patch.label }),
-        ...(patch.unit !== undefined && { unit: patch.unit }),
-        ...(patch.qtyDecimals !== undefined && { qtyDecimals: patch.qtyDecimals }),
-        ...(patch.priceMinor !== undefined && { priceMinor: patch.priceMinor }),
-        ...(patch.costMinor !== undefined && { costMinor: patch.costMinor }),
-        ...(patch.sortOrder !== undefined && { sortOrder: patch.sortOrder }),
-        ...(patch.interchangeGroupId !== undefined && { interchangeGroupId: patch.interchangeGroupId }),
-      })
-      .where(eq(productVariants.id, id));
+    await db.transaction(async (tx) => {
+      const [current] = await tx.select({ preferredLocationId: productVariants.preferredLocationId })
+        .from(productVariants).where(eq(productVariants.id, id)).for("update");
+      if (!current) throw new ProductError("VARIANT_NOT_FOUND");
+      if (patch.preferredLocationId !== current.preferredLocationId) {
+        await assertPreferredLocations(tx, [patch.preferredLocationId]);
+      }
+      await tx.update(productVariants).set({
+        sku: patch.sku,
+        barcode: patch.barcode,
+        label: patch.label,
+        unit: patch.unit,
+        qtyDecimals: patch.qtyDecimals,
+        priceMinor: patch.priceMinor,
+        costMinor: patch.costMinor,
+        sortOrder: patch.sortOrder,
+        interchangeGroupId: patch.interchangeGroupId,
+        preferredLocationId: patch.preferredLocationId,
+      }).where(eq(productVariants.id, id));
+    });
   } catch (e) {
     throw translateDbError(e);
   }

@@ -71,14 +71,20 @@ class PurchaseItemSummary {
 
 /// The open draft receiving check (a draft PurchaseDelivery).
 class ReceivingCheck {
-  ReceivingCheck({required this.id, required this.targetLocationId});
+  ReceivingCheck({
+    required this.id,
+    required this.targetLocationId,
+    this.usePreferredLocations = false,
+  });
 
   final String id;
-  final String targetLocationId;
+  final String? targetLocationId;
+  final bool usePreferredLocations;
 
   factory ReceivingCheck.fromJson(Map<String, dynamic> j) => ReceivingCheck(
         id: j['id'] as String,
-        targetLocationId: j['targetLocationId'] as String,
+        targetLocationId: j['targetLocationId'] as String?,
+        usePreferredLocations: j['usePreferredLocations'] == true,
       );
 }
 
@@ -132,6 +138,8 @@ class StockLevel {
     required this.unit,
     required this.qtyDecimals,
     required this.onHand,
+    this.locationId,
+    this.preferredLocationName,
     this.categoryId,
   });
 
@@ -144,6 +152,8 @@ class StockLevel {
   final String unit;
   final int qtyDecimals;
   final num onHand;
+  final String? locationId;
+  final String? preferredLocationName;
   final String? categoryId;
 
   StockLevel withCategoryId(String? categoryId) => StockLevel(
@@ -156,6 +166,8 @@ class StockLevel {
         unit: unit,
         qtyDecimals: qtyDecimals,
         onHand: onHand,
+        locationId: locationId,
+        preferredLocationName: preferredLocationName,
         categoryId: categoryId,
       );
 
@@ -179,6 +191,8 @@ class StockLevel {
         unit: j['unit'] as String,
         qtyDecimals: j['qtyDecimals'] as int,
         onHand: j['onHand'] as num,
+        locationId: j['locationId'] as String?,
+        preferredLocationName: j['preferredLocationName'] as String?,
         categoryId: j['categoryId'] as String?,
       );
 }
@@ -312,7 +326,9 @@ class VariantInfo {
   final String? sku;
   final String? label;
 
-  VariantInfo(this.productName, this.sku, this.label);
+  final String? preferredLocationId;
+
+  VariantInfo(this.productName, this.sku, this.label, {this.preferredLocationId});
 
   String get displayName => [
         productName,
@@ -335,7 +351,9 @@ Map<String, VariantInfo> buildVariantLabelMap(List<dynamic> products) {
       final variant = v as Map<String, dynamic>;
       final sku = variant['sku'] as String?;
       final label = variant['label'] as String?;
-      map[variant['id'] as String] = VariantInfo(name, sku, label);
+      map[variant['id'] as String] = VariantInfo(
+        name, sku, label, preferredLocationId: variant['preferredLocationId'] as String?,
+      );
     }
   }
   return map;
@@ -346,6 +364,7 @@ class TransferSummary {
     required this.id,
     required this.targetLocationId,
     required this.createdAt,
+    this.usePreferredLocations = false,
     this.notes,
     required this.status,
     required this.items,
@@ -353,6 +372,7 @@ class TransferSummary {
 
   final String id;
   final String targetLocationId;
+  final bool usePreferredLocations;
   final String createdAt;
   final String? notes;
   final String status;
@@ -361,6 +381,7 @@ class TransferSummary {
   factory TransferSummary.fromJson(Map<String, dynamic> j) => TransferSummary(
         id: j['id'] as String,
         targetLocationId: j['targetLocationId'] as String,
+        usePreferredLocations: j['usePreferredLocations'] == true,
         createdAt: j['createdAt'] as String,
         notes: j['notes'] as String?,
         status: j['status'] as String,

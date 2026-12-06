@@ -15,6 +15,10 @@ export const typeDefs = /* GraphQL */ `
     code: String
     notes: String
     sortOrder: Int!
+    "Occupied cells in the parent's grid. Unplaced locations have an empty footprint."
+    gridCells: [[Int!]!]!
+    gridColor: String!
+    gridRevision: Int!
     archivedAt: String
     createdAt: String!
     updatedAt: String!
@@ -32,6 +36,8 @@ export const typeDefs = /* GraphQL */ `
       code: String
       notes: String
       sortOrder: Int
+      gridCells: [[Int!]!]
+      gridColor: String
     ): Location!
     updateLocation(
       id: ID!
@@ -40,6 +46,9 @@ export const typeDefs = /* GraphQL */ `
       code: String
       notes: String
       sortOrder: Int
+      gridCells: [[Int!]!]
+      gridColor: String
+      expectedGridRevision: Int
     ): Location!
     setLocationArchived(id: ID!, archived: Boolean!): Location!
     "Hard delete — root-only. Refused if the location has children or holds stock."
@@ -66,6 +75,7 @@ type WithDates = {
 
 export const resolvers = {
   Location: {
+    gridCells: (l: { gridCells?: number[][] | null }) => l.gridCells ?? [],
     createdAt: (l: WithDates) => iso(l.createdAt),
     updatedAt: (l: WithDates) => iso(l.updatedAt),
     archivedAt: (l: WithDates) => iso(l.archivedAt),
