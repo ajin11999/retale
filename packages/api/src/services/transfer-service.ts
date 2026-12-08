@@ -13,7 +13,7 @@ import {
   stockTransfers,
 } from "../db/schema/transfers.ts";
 import { db } from "../lib/db.ts";
-import { activePreferredLocations, recordMovement } from "./stock-service.ts";
+import { activePreferredLocations, lockStockVariants, lockedStockQty, recordMovement, StockError } from "./stock-service.ts";
 
 export type TransferErrorCode =
   | "TRANSFER_NOT_FOUND"
@@ -22,6 +22,8 @@ export type TransferErrorCode =
   | "INVALID_INPUT"
   | "SAME_LOCATION"
   | "EMPTY_TRANSFER"
+  | "INSUFFICIENT_SOURCE_STOCK"
+  | "STALE_TRANSFER_REVIEW"
   | "NOT_DRAFT"
   | "NOT_IN_TRANSIT"
   | "ALREADY_RECEIVED";
@@ -38,6 +40,12 @@ export class TransferError extends Error {
 
 type Transfer = typeof stockTransfers.$inferSelect;
 type TransferItem = typeof stockTransferItems.$inferSelect;
+
+type TransferLine = { variantId: string; qty: number; sourceLocationId: string };
+export type DispatchReview = {
+  targetLocationId: string;
+  items: (TransferLine & { expectedSourceQty: number; expectedDestinationQty: number })[];
+};
 
 /** A drizzle transaction handle; structurally a subset of `db`. */
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -102,13 +110,17 @@ export function listTransferItems(transferId: string): Promise<TransferItem[]> {
 }
 
 export async function createTransfer(input: {
+  draftId?: string | null;
   targetLocationId: string;
-  items?: { variantId: string; qty: number; sourceLocationId: string }[];
+  items?: TransferLine[];
   usePreferredLocations?: boolean;
   notes?: string | null;
   createdByUserId: string;
 }): Promise<Transfer> {
   if (input.items?.length === 0) throw new TransferError("EMPTY_TRANSFER");
+  if (input.draftId != null && !/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(input.draftId)) {
+    throw new TransferError("INVALID_INPUT", "draftId must be a ULID");
+  }
   const items = input.items ?? [];
 
   return db.transaction(async (tx) => {
@@ -133,7 +145,7 @@ export async function createTransfer(input: {
       await snapshotFor(tx, item.variantId);
     }
 
-    const transferId = ulid();
+    const transferId = input.draftId ?? ulid();
     await tx.insert(stockTransfers).values({
       id: transferId,
       targetLocationId: input.targetLocationId,
@@ -168,37 +180,57 @@ async function moveLines(
   transfer: Transfer,
   direction: "out" | "in",
   createdByUserId: string,
+  review?: DispatchReview | null,
 ): Promise<void> {
   const items = await tx
     .select()
     .from(stockTransferItems)
     .where(eq(stockTransferItems.transferId, transfer.id));
   if (!items.length) throw new TransferError("EMPTY_TRANSFER");
+  const variantIds = items.map(item => {
+    if (!item.variantId) {
+      throw new TransferError("VARIANT_NOT_FOUND", `transfer line ${item.id} references a deleted variant`);
+    }
+    return item.variantId;
+  });
+  try {
+    await lockStockVariants(tx, variantIds);
+  } catch (error) {
+    if (error instanceof StockError && error.code === "VARIANT_NOT_FOUND") {
+      throw new TransferError("VARIANT_NOT_FOUND");
+    }
+    throw error;
+  }
+  if (review) await checkDispatchReview(tx, transfer, items, review);
   const type = direction === "out" ? "transfer_out" : "transfer_in";
   const sign = direction === "out" ? -1 : 1;
   const preferences = transfer.usePreferredLocations
     ? await activePreferredLocations(tx, items.flatMap(item => item.variantId ? [item.variantId] : []))
     : new Map<string, string>();
-  if (direction === "in" && items.some(item => !item.variantId || !preferences.has(item.variantId))) {
-    const fallback = await tx.query.locations.findFirst({ where: eq(locations.id, transfer.targetLocationId) });
+  if ((direction === "in" || review) && variantIds.some(id => !preferences.has(id))) {
+    const [fallback] = await tx.select().from(locations)
+      .where(eq(locations.id, transfer.targetLocationId)).for("update");
     if (!fallback || fallback.archivedAt) {
       throw new TransferError("LOCATION_NOT_FOUND", "The fallback location is archived or missing.");
     }
   }
-  for (const item of items) {
-    // The variant may be gone (its product was hard-deleted) — the line keeps
-    // its display snapshot, but no stock can move for it anymore.
-    if (!item.variantId) {
-      throw new TransferError("VARIANT_NOT_FOUND", `transfer line ${item.id} references a deleted variant`);
-    }
-    const destination = preferences.get(item.variantId) ?? transfer.targetLocationId;
+  for (const [index, item] of items.entries()) {
+    const variantId = variantIds[index]!;
+    const destination = preferences.get(variantId) ?? transfer.targetLocationId;
     if (direction === "out" && destination === item.sourceLocationId) {
       throw new TransferError("SAME_LOCATION", `${item.snapshotSku}: the destination matches the source.`);
     }
     const locationId = direction === "out" ? item.sourceLocationId : destination;
+    if (direction === "out") {
+      const available = await lockedStockQty(tx, variantId, locationId);
+      if (available < item.qty) {
+        throw new TransferError("INSUFFICIENT_SOURCE_STOCK",
+          `${item.snapshotSku} at source ${locationId}: need ${item.qty}, available ${available}.`);
+      }
+    }
     await recordMovement(
       {
-        variantId: item.variantId,
+        variantId,
         locationId,
         type,
         qtyDelta: sign * item.qty,
@@ -215,9 +247,31 @@ async function moveLines(
   }
 }
 
+async function checkDispatchReview(tx: Tx, transfer: Transfer, items: TransferItem[], review: DispatchReview) {
+  const changedDraft = () => new TransferError("STALE_TRANSFER_REVIEW", "The draft differs from the reviewed transfer.");
+  if (transfer.usePreferredLocations || transfer.targetLocationId !== review.targetLocationId ||
+      items.length !== review.items.length) throw changedDraft();
+
+  const key = (variantId: string | null, sourceLocationId: string) => JSON.stringify([variantId, sourceLocationId]);
+  const expected = new Map(review.items.map(item => [key(item.variantId, item.sourceLocationId), item]));
+  for (const item of items) {
+    const itemKey = key(item.variantId, item.sourceLocationId);
+    const reviewed = expected.get(itemKey);
+    if (!reviewed || reviewed.qty !== item.qty) throw changedDraft();
+    expected.delete(itemKey);
+    const source = await lockedStockQty(tx, reviewed.variantId, reviewed.sourceLocationId);
+    const destination = await lockedStockQty(tx, reviewed.variantId, transfer.targetLocationId);
+    if (source !== reviewed.expectedSourceQty || destination !== reviewed.expectedDestinationQty) {
+      throw new TransferError("STALE_TRANSFER_REVIEW",
+        `${item.snapshotSku}: reviewed source/destination ${reviewed.expectedSourceQty}/${reviewed.expectedDestinationQty}, current ${source}/${destination}. Preview and review again.`);
+    }
+  }
+}
+
 export async function dispatchTransfer(
   id: string,
   dispatchedByUserId: string,
+  review?: DispatchReview | null,
 ): Promise<Transfer> {
   return db.transaction(async (tx) => {
     const [transfer] = await tx.select().from(stockTransfers).where(eq(stockTransfers.id, id)).for("update");
@@ -230,6 +284,7 @@ export async function dispatchTransfer(
       transfer,
       "out",
       dispatchedByUserId,
+      review,
     );
     await tx
       .update(stockTransfers)

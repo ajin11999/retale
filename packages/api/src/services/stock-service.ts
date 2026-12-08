@@ -50,6 +50,7 @@ const COST_AFFECTING: ReadonlySet<MovementType> = new Set([
 export type StockErrorCode =
   | "VARIANT_NOT_FOUND"
   | "INVALID_INPUT"
+  | "STALE_STOCK_COUNT"
   | "NO_STOCK_TO_PULL"
   | "BUNDLE_NO_STOCK"
   | "NON_STOCK_NO_QTY";
@@ -86,6 +87,22 @@ function stockRowWhere(variantId: string, locationId: string | null) {
   );
 }
 
+/** Serialize stock writers, including writes to buckets that do not exist yet. */
+export async function lockStockVariants(tx: Tx, variantIds: Iterable<string>): Promise<void> {
+  const ids = [...new Set(variantIds)];
+  if (!ids.length) return;
+  const rows = await tx.select({ id: productVariants.id }).from(productVariants)
+    .where(inArray(productVariants.id, ids)).orderBy(asc(productVariants.id)).for("update");
+  if (rows.length !== ids.length) throw new StockError("VARIANT_NOT_FOUND");
+}
+
+/** Read the latest balance after taking the variant lock, even in a transaction with an older snapshot. */
+export async function lockedStockQty(tx: Tx, variantId: string, locationId: string | null): Promise<number> {
+  const rows = await tx.select({ qty: stockLocations.qty }).from(stockLocations)
+    .where(stockRowWhere(variantId, locationId)).for("update");
+  return rows.reduce((total, row) => total + row.qty, 0);
+}
+
 export interface RecordMovementInput {
   variantId: string;
   locationId?: string | null;
@@ -116,7 +133,9 @@ function weightedAverage(
 }
 
 async function recordMovementTx(tx: Tx, input: RecordMovementInput): Promise<Movement> {
-  const variant = await loadVariant(tx, input.variantId);
+  const [variant] = await tx.select().from(productVariants)
+    .where(eq(productVariants.id, input.variantId)).for("update");
+  if (!variant) throw new StockError("VARIANT_NOT_FOUND");
   const locationId = input.locationId ?? null;
 
   // Bundle products carry no stock — reject any movement targeting them.
@@ -171,11 +190,9 @@ async function recordMovementTx(tx: Tx, input: RecordMovementInput): Promise<Mov
 
   // --- Per-location running total cache ---
   if (input.qtyDelta !== 0) {
-    const existing = await tx
-      .select()
-      .from(stockLocations)
-      .where(stockRowWhere(input.variantId, locationId));
-    const current = existing[0];
+    // The caller may have established a snapshot before locking the variant.
+    const [current] = await tx.select().from(stockLocations)
+      .where(stockRowWhere(input.variantId, locationId)).for("update");
     if (current) {
       await tx
         .update(stockLocations)
@@ -192,15 +209,13 @@ async function recordMovementTx(tx: Tx, input: RecordMovementInput): Promise<Mov
   }
 
   // --- Denormalized totals on the variant ---
-  const totals = await tx
+  const [totals] = await tx
     .select({ total: sql<number>`COALESCE(SUM(${stockLocations.qty}), 0)` })
-    .from(stockLocations)
-    .where(eq(stockLocations.variantId, input.variantId));
-
+    .from(stockLocations).where(eq(stockLocations.variantId, input.variantId)).for("update");
   await tx
     .update(productVariants)
     .set({
-      totalQty: Number(totals[0]?.total ?? 0),
+      totalQty: Number(totals?.total ?? 0),
       ...(nextCost != null && { costMinor: nextCost }),
     })
     .where(eq(productVariants.id, input.variantId));
@@ -396,6 +411,8 @@ export interface BulkCountLine {
   variantId: string;
   /** The counted on-hand quantity at the location, in the variant's smallest unit. */
   countedQty: number;
+  /** On-hand quantity shown to the counter before entering the count. */
+  expectedQty: number;
   expectedLocationId?: string | null;
 }
 
@@ -415,7 +432,12 @@ export function bulkAdjustStock(input: {
   const reason = input.reason.trim();
   if (!reason) throw new StockError("INVALID_INPUT", "a reason is required");
   const fallback = input.locationId ?? null;
+  const variantIds = new Set(input.lines.map(line => line.variantId));
+  if (variantIds.size !== input.lines.length) {
+    throw new StockError("INVALID_INPUT", "a variant may appear only once in a count sheet");
+  }
   return db.transaction(async (tx) => {
+    await lockStockVariants(tx, variantIds);
     const preferences = input.usePreferredLocations
       ? await activePreferredLocations(tx, input.lines.map(line => line.variantId))
       : new Map<string, string>();
@@ -429,11 +451,11 @@ export function bulkAdjustStock(input: {
         throw new StockError("INVALID_INPUT", "A preferred location changed. Reload the count sheet before applying counts.");
       }
       const counted = Math.round(line.countedQty);
-      const existing = await tx
-        .select()
-        .from(stockLocations)
-        .where(stockRowWhere(line.variantId, locationId));
-      const current = existing[0]?.qty ?? 0;
+      const current = await lockedStockQty(tx, line.variantId, locationId);
+      if (!Number.isSafeInteger(line.expectedQty) || current !== line.expectedQty) {
+        throw new StockError("STALE_STOCK_COUNT",
+          `Stock changed for variant ${line.variantId}: reviewed ${line.expectedQty}, current ${current}. Reload the count sheet and review again.`);
+      }
       const delta = counted - current;
       if (delta === 0) continue;
       await recordMovement(

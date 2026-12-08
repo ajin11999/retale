@@ -581,6 +581,7 @@ class _ReconcileScreenState extends State<ReconcileScreen> {
             {
               'variantId': row.variantId,
               'countedQty': _counted[row.variantId],
+              'expectedQty': row.onHand,
               'expectedLocationId': row.locationId,
             },
       ];

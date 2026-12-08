@@ -43,6 +43,20 @@ export const typeDefs = /* GraphQL */ `
     qty: Int!
   }
 
+  input StockTransferReviewedItemInput {
+    sourceLocationId: ID!
+    variantId: ID!
+    qty: Int!
+    expectedSourceQty: Float!
+    expectedDestinationQty: Float!
+  }
+
+  "Require an exact match to the reviewed draft and balances at dispatch."
+  input StockTransferDispatchReviewInput {
+    targetLocationId: ID!
+    items: [StockTransferReviewedItemInput!]!
+  }
+
   extend type Query {
     stockTransfers(limit: Int): [StockTransfer!]!
     stockTransfer(id: ID!): StockTransfer
@@ -51,13 +65,15 @@ export const typeDefs = /* GraphQL */ `
   extend type Mutation {
     "Draft a transfer between two locations. Moves no stock yet."
     createStockTransfer(
+      "Optional client-allocated ULID; look up this ID before retrying a create."
+      draftId: ID
       targetLocationId: ID!
       usePreferredLocations: Boolean
       items: [StockTransferItemInput!]
       notes: String
     ): StockTransfer!
     "Dispatch a draft — debits stock from the source location."
-    dispatchStockTransfer(id: ID!): StockTransfer!
+    dispatchStockTransfer(id: ID!, review: StockTransferDispatchReviewInput): StockTransfer!
     "Add lines to an existing draft stock transfer."
     addStockTransferItems(id: ID!, items: [StockTransferItemInput!]!): StockTransfer!
     "Remove a line from an existing draft stock transfer."
@@ -125,6 +141,7 @@ export const resolvers = {
     createStockTransfer: async (
       _: unknown,
       args: {
+        draftId?: string | null;
         targetLocationId: string;
         usePreferredLocations?: boolean | null;
         items?: { variantId: string; qty: number; sourceLocationId: string }[];
@@ -135,6 +152,7 @@ export const resolvers = {
       const viewer = await requirePermission(ctx, "stock.transfer.create");
       try {
         return await transfers.createTransfer({
+          draftId: args.draftId,
           targetLocationId: args.targetLocationId,
           usePreferredLocations: args.usePreferredLocations ?? false,
           items: args.items,
@@ -147,12 +165,12 @@ export const resolvers = {
     },
     dispatchStockTransfer: async (
       _: unknown,
-      args: { id: string },
+      args: { id: string; review?: transfers.DispatchReview | null },
       ctx: GraphQLContext,
     ) => {
       const viewer = await requirePermission(ctx, "stock.transfer.dispatch");
       try {
-        return await transfers.dispatchTransfer(args.id, viewer.userId);
+        return await transfers.dispatchTransfer(args.id, viewer.userId, args.review);
       } catch (e) {
         asGraphQLError(e);
       }

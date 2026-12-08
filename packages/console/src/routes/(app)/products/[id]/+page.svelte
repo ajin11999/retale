@@ -342,7 +342,6 @@
     ...interchangeGroups.map((g) => ({ value: g.id, label: g.name })),
   ]);
   const variantLocations = new ConsoleVariantLocationsStore();
-  const canViewLocations = $derived(has("location.edit"));
   $effect(() => {
     if (canViewLocations) void variantLocations.fetch({ policy: CachePolicy.NetworkOnly });
   });
@@ -363,6 +362,7 @@
   // those fields from mutations so a partial edit isn't rejected wholesale.
   const viewer = $derived(page.data.user as Viewer | undefined);
   const has = (key: string) => !!viewer && viewer.permissions.includes(key);
+  const canViewLocations = $derived(has("location.edit"));
   const canEdit = $derived(has("product.edit"));
   const canEditTax = $derived(has("product.edit_tax"));
   const canEditPrice = $derived(has("product.edit_price"));

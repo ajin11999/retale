@@ -132,9 +132,9 @@ describe("bulkAdjustStock", () => {
       reason: "Stocktake",
       createdByUserId: userId,
       lines: [
-        { variantId: down, countedQty: 8 }, // −2
-        { variantId: up, countedQty: 12 }, // +7
-        { variantId: same, countedQty: 8 }, // unchanged → skipped
+        { variantId: down, expectedQty: 10, countedQty: 8 }, // −2
+        { variantId: up, expectedQty: 5, countedQty: 12 }, // +7
+        { variantId: same, expectedQty: 8, countedQty: 8 }, // unchanged → skipped
       ],
     });
 
@@ -160,7 +160,7 @@ describe("bulkAdjustStock", () => {
       locationId: locId,
       reason: "Initial count",
       createdByUserId: userId,
-      lines: [{ variantId: v, countedQty: 25 }],
+      lines: [{ variantId: v, expectedQty: 0, countedQty: 25 }],
     });
 
     expect(adjusted).toBe(1);
@@ -175,7 +175,7 @@ describe("bulkAdjustStock", () => {
         locationId: locId,
         reason: "   ",
         createdByUserId: userId,
-        lines: [{ variantId: v, countedQty: 2 }],
+        lines: [{ variantId: v, expectedQty: 1, countedQty: 2 }],
       });
     } catch (e) {
       err = e;
@@ -193,8 +193,8 @@ describe("bulkAdjustStock", () => {
         reason: "Stocktake",
         createdByUserId: userId,
         lines: [
-          { variantId: good, countedQty: 5 },
-          { variantId: ulid(), countedQty: 3 }, // nonexistent → VARIANT_NOT_FOUND
+          { variantId: good, expectedQty: 10, countedQty: 5 },
+          { variantId: ulid(), expectedQty: 0, countedQty: 3 }, // nonexistent → VARIANT_NOT_FOUND
         ],
       });
     } catch (e) {
@@ -216,7 +216,7 @@ test("preferred count sheets read and write each displayed bucket and reject cha
   expect(rows).toMatchObject([{ variantId, locationId: preferred, onHand: 0 }]);
   const count = {
     locationId: locId, usePreferredLocations: true, reason: "Count", createdByUserId: userId,
-    lines: [{ variantId, expectedLocationId: preferred, countedQty: 7 }],
+    lines: [{ variantId, expectedLocationId: preferred, expectedQty: 0, countedQty: 7 }],
   };
   await bulkAdjustStock(count);
   expect(await onHand(variantId, preferred)).toBe(7);
@@ -225,4 +225,34 @@ test("preferred count sheets read and write each displayed bucket and reject cha
   await db.update(locations).set({ archivedAt: new Date() }).where(eq(locations.id, preferred));
   await expect(bulkAdjustStock(count)).rejects.toThrow("preferred location changed");
   expect(await onHand(variantId, locId)).toBe(12);
+});
+
+test("a stale unlocated count rejects the whole batch, even if the new on-hand equals the count", async () => {
+  const first = await seedVariant({ qty: -4, locationId: null });
+  const stale = await seedVariant({ qty: 3, locationId: null });
+  const input = {
+    locationId: null, reason: "Unlocated count", createdByUserId: userId,
+    lines: [
+      { variantId: first, expectedQty: -4, countedQty: 0 },
+      { variantId: stale, expectedQty: -1, countedQty: 3 },
+    ],
+  };
+  await expect(bulkAdjustStock(input)).rejects.toMatchObject({ code: "STALE_STOCK_COUNT" });
+  expect(await onHand(first, null)).toBe(-4);
+  expect(await onHand(stale, null)).toBe(3);
+});
+
+test("concurrent retries cannot both apply a count from the same unlocated balance", async () => {
+  const variantId = await seedVariant({ qty: -2, locationId: null });
+  const input = {
+    locationId: null, reason: "Unlocated count", createdByUserId: userId,
+    lines: [{ variantId, expectedQty: -2, countedQty: 1 }],
+  };
+  const results = await Promise.allSettled([bulkAdjustStock(input), bulkAdjustStock(input)]);
+  expect(results).toContainEqual({ status: "fulfilled", value: 1 });
+  expect(results.find(result => result.status === "rejected")).toMatchObject({
+    reason: { code: "STALE_STOCK_COUNT" },
+  });
+  expect(await onHand(variantId, null)).toBe(1);
+  expect(await db.select().from(stockMovements).where(eq(stockMovements.variantId, variantId))).toHaveLength(1);
 });

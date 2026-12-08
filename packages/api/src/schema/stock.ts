@@ -62,6 +62,8 @@ export const typeDefs = /* GraphQL */ `
   input BulkStockCountInput {
     variantId: ID!
     countedQty: Float!
+    "Reject the entire count if current on-hand differs from this reviewed quantity."
+    expectedQty: Float!
     expectedLocationId: ID
   }
 

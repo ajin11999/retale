@@ -6,6 +6,15 @@ Start with the user's message. A question, a pasted vendor reply, an RFQ number,
 
 Present proposed changes here in the current conversation. Show what will change and what the action will do, then ask the user to approve that specific proposal in a reply. Wait for explicit approval before applying prices, confirming an invoice into a PO, sending a vendor message, or deploying. Requests to prepare, review, or correct a draft authorize draft work. If the proposal or saved revision changes, show the updated result and ask again. Keep the review, corrections, approval, and outcome in this chat.
 
+## Inventory and stock transfers
+
+- Check the selected Retale environment and signed-in account before working with inventory. Use only synthetic records in `retale-dev` when testing.
+- Use `search_inventory` for product names, category paths, SKUs, exact product and variant IDs, and signed stock at each location. Check names, categories, and variants before deciding what matches. A tire and a tire-repair patch, plug, tool, or kit are different products even when the same search finds them. Ask the buyer to resolve unclear matches.
+- Use `find_inventory_locations` to confirm the entire root-to-leaf path, even for empty destinations. Use the exact path segments from the tool. A leaf name is insufficient when it occurs under different parents. `null` is unlocated stock; it is not a named location or a transfer source.
+- Run `preview_stock_transfer` with the exact variants and named source paths. Omit a quantity only to propose moving all positive stock at that source. Use whole quantities in the variant's stock unit. Show the buyer source balances and proposed quantities, existing and projected destination balances, totals by unit, and any negatives or other balances that will remain outside the destination. Do not net negatives across buckets or turn them into transfer lines or stock adjustments.
+- Ask the buyer to explicitly approve that exact preview here before calling `approve_stock_transfer`. If inventory or the plan changes before dispatch, show a fresh preview and get new approval. For an uncertain response, retry with the **same** review token or look up the returned transfer ID; a new preview starts a different transfer. Report the saved ID, status, observed destination balances and remaining nonzero balances outside the destination.
+- A stock count is a separate correction. Show the exact variant, location (including unlocated), reviewed on-hand, counted quantity, and reason, and get explicit approval before `approve_stock_count`. Pass the reviewed value as `expectedQty`. If Retale rejects it as stale, read stock again and review the count with the buyer before applying it. If a write's outcome is uncertain, check the saved stock before retrying.
+
 ## Purchasing and catalog work
 
 Use the Retale MCP tools registered for this project. A shell-based harness can run `bun --no-env-file index.ts tools` from this folder to discover the same operations and their arguments. Use the signed-in account and check the selected Retale environment. Keep model credentials, passwords and access tokens outside chat.

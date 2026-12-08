@@ -157,6 +157,72 @@ describe("creating transfers", () => {
 });
 
 describe("the dispatch → receive lifecycle", () => {
+  test("insufficient aggregate source stock rolls back all debits", async () => {
+    const variantId = await seedVariant(5);
+    const transfer = await createTransfer({
+      targetLocationId: targetId,
+      items: [
+        { variantId, sourceLocationId: sourceId, qty: 3 },
+        { variantId, sourceLocationId: sourceId, qty: 3 },
+      ],
+      createdByUserId: userId,
+    });
+    await expectError("INSUFFICIENT_SOURCE_STOCK", () => dispatchTransfer(transfer.id, userId));
+    expect(await stockAt(variantId, sourceId)).toBe(5);
+    expect(await stockAt(variantId, targetId)).toBe(0);
+  });
+
+  test("competing dispatches cannot overdraw the same source", async () => {
+    const variantId = await seedVariant(5);
+    const input = { targetLocationId: targetId, items: [{ variantId, sourceLocationId: sourceId, qty: 4 }], createdByUserId: userId };
+    const a = await createTransfer(input);
+    const b = await createTransfer(input);
+    const results = await Promise.allSettled([dispatchTransfer(a.id, userId), dispatchTransfer(b.id, userId)]);
+    expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
+    expect(results.find(result => result.status === "rejected")).toMatchObject({
+      reason: { code: "INSUFFICIENT_SOURCE_STOCK" },
+    });
+    expect(await stockAt(variantId, sourceId)).toBe(1);
+  });
+
+  test("dispatch compares the current source, destination and draft to the review", async () => {
+    const variantId = await seedVariant(5);
+    await adjustStock({ variantId, locationId: targetId, qtyDelta: 2, createdByUserId: userId });
+    const line = { variantId, sourceLocationId: sourceId, qty: 2 };
+    const transfer = await createTransfer({ targetLocationId: targetId, items: [line], createdByUserId: userId });
+    const review = {
+      targetLocationId: targetId,
+      items: [{ ...line, expectedSourceQty: 5, expectedDestinationQty: 2 }],
+    };
+    await expectError("STALE_TRANSFER_REVIEW", () => dispatchTransfer(transfer.id, userId, {
+      ...review, items: [{ ...review.items[0]!, qty: 1 }],
+    }));
+    await adjustStock({ variantId, locationId: sourceId, qtyDelta: -1, createdByUserId: userId });
+    await expectError("STALE_TRANSFER_REVIEW", () => dispatchTransfer(transfer.id, userId, review));
+    await adjustStock({ variantId, locationId: targetId, qtyDelta: 1, createdByUserId: userId });
+    await expectError("STALE_TRANSFER_REVIEW", () => dispatchTransfer(transfer.id, userId, {
+      ...review, items: [{ ...review.items[0]!, expectedSourceQty: 4 }],
+    }));
+    expect(await stockAt(variantId, sourceId)).toBe(4);
+    expect(await stockAt(variantId, targetId)).toBe(3);
+  });
+
+  test("retrying draft creation with the same ID cannot create a second transfer", async () => {
+    const variantId = await seedVariant(5);
+    const draftId = ulid();
+    const input = { draftId, targetLocationId: targetId, items: [{ variantId, sourceLocationId: sourceId, qty: 3 }], createdByUserId: userId };
+    const attempts = await Promise.allSettled([createTransfer(input), createTransfer(input)]);
+    const saved = attempts.filter(attempt => attempt.status === "fulfilled");
+    expect(saved).toHaveLength(1);
+    expect(saved[0]?.value.id).toBe(draftId);
+    expect(await listTransferItems(draftId)).toHaveLength(1);
+    await dispatchTransfer(draftId, userId);
+    await receiveTransfer(draftId, userId);
+    await expectError("NOT_IN_TRANSIT", () => receiveTransfer(draftId, userId));
+    expect(await stockAt(variantId, sourceId)).toBe(2);
+    expect(await stockAt(variantId, targetId)).toBe(3);
+  });
+
   test("dispatch debits the source, receive credits the target", async () => {
     const variantId = await seedVariant(100);
     const transfer = await createTransfer({

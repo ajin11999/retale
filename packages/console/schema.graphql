@@ -573,10 +573,19 @@ type Mutation {
   setTrackingAccountVariants(accountId: ID!, variantIds: [ID!]!): [TrackingLinkedVariant!]!
 
   """Draft a transfer between two locations. Moves no stock yet."""
-  createStockTransfer(targetLocationId: ID!, usePreferredLocations: Boolean, items: [StockTransferItemInput!], notes: String): StockTransfer!
+  createStockTransfer(
+    """
+    Optional client-allocated ULID; look up this ID before retrying a create.
+    """
+    draftId: ID
+    targetLocationId: ID!
+    usePreferredLocations: Boolean
+    items: [StockTransferItemInput!]
+    notes: String
+  ): StockTransfer!
 
   """Dispatch a draft — debits stock from the source location."""
-  dispatchStockTransfer(id: ID!): StockTransfer!
+  dispatchStockTransfer(id: ID!, review: StockTransferDispatchReviewInput): StockTransfer!
 
   """Add lines to an existing draft stock transfer."""
   addStockTransferItems(id: ID!, items: [StockTransferItemInput!]!): StockTransfer!
@@ -1055,6 +1064,11 @@ One line of a bulk count: a variant and its counted on-hand at the location.
 input BulkStockCountInput {
   variantId: ID!
   countedQty: Float!
+
+  """
+  Reject the entire count if current on-hand differs from this reviewed quantity.
+  """
+  expectedQty: Float!
   expectedLocationId: ID
 }
 
@@ -2094,6 +2108,20 @@ input StockTransferItemInput {
   sourceLocationId: ID!
   variantId: ID!
   qty: Int!
+}
+
+input StockTransferReviewedItemInput {
+  sourceLocationId: ID!
+  variantId: ID!
+  qty: Int!
+  expectedSourceQty: Float!
+  expectedDestinationQty: Float!
+}
+
+"""Require an exact match to the reviewed draft and balances at dispatch."""
+input StockTransferDispatchReviewInput {
+  targetLocationId: ID!
+  items: [StockTransferReviewedItemInput!]!
 }
 
 enum ReorderStatus {

@@ -271,6 +271,7 @@
     const lines = changedRows.map((r) => ({
       variantId: r.variantId,
       countedQty: parseCount(counted[r.variantId]) as number,
+      expectedQty: r.onHand,
       expectedLocationId: r.locationId,
     }));
     if (lines.length === 0) return;

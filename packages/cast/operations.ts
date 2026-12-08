@@ -3,6 +3,7 @@ import { open, realpath } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { CastClient } from "./client.ts";
+import { approveStockCount, approveTransfer, findInventoryLocations, previewTransfer, searchInventory } from "./inventory.ts";
 
 type Args = Record<string, unknown>;
 type Schema = Record<string, unknown>;
@@ -39,8 +40,22 @@ const rfqLine = object({
   sourceKind: { type: "string", enum: ["notes", "reorder", "requisition"] },
   sourceId: id, description: string(300), quantity: { type: "integer", minimum: 1, maximum: 1_000_000_000 },
 }, ["sourceKind", "description", "quantity"]);
+const locationPath = { ...array(string(200), 16), minItems: 1, description: "Exact, case-sensitive names from the root to the location, e.g. [\"Warehouse\", \"Rack 1\"]." };
+const transferLine = object({
+  productId: id, variantId: id, sourcePath: locationPath,
+  quantity: { type: "integer", minimum: 1, maximum: 2147483647, description: "Omit to move all positive on-hand at this named location." },
+}, ["productId", "variantId", "sourcePath"]);
+const countLine = object({
+  variantId: id, expectedQty: { type: "integer" }, countedQty: { type: "integer", minimum: 0 },
+}, ["variantId", "expectedQty", "countedQty"]);
+const approved = { const: true };
 
 export const tools = [
+  { name: "search_inventory", description: "Search active products by name and see exact variant IDs, category paths, and signed stock balances at every location, including unlocated. Use category and product identity to distinguish tires from repair supplies.", inputSchema: object({ search, categoryId: id, ...paging }, ["search"]) },
+  { name: "find_inventory_locations", description: "Find Retale locations by their full path, including empty locations. Use the returned path segments for exact inventory actions.", inputSchema: object({ search, ...paging }) },
+  { name: "preview_stock_transfer", description: "Preview selected variants moving from exact named source paths to one exact destination. Shows source quantities, negative and unlocated balances, existing destination stock, and totals. Makes no writes. Show the preview in chat and get explicit approval.", inputSchema: object({ destinationPath: locationPath, lines: { ...array(transferLine, 50), minItems: 1 } }, ["destinationPath", "lines"]) },
+  { name: "approve_stock_transfer", description: "Only after explicit approval in chat, draft, dispatch, and receive the exact reviewed transfer. Use the original review token unchanged for retries. Returns the transfer ID and observed stock at and outside the destination.", inputSchema: object({ reviewToken: string(300000), approved }, ["reviewToken", "approved"]) },
+  { name: "approve_stock_count", description: "Only after explicit approval in chat, reconcile counted quantities at an exact path (null for unlocated). Each expectedQty must be the reviewed on-hand; a mismatch rejects the entire count.", inputSchema: object({ locationPath: nullable(locationPath), reason: string(500), lines: { ...array(countLine, 50), minItems: 1 }, approved }, ["locationPath", "reason", "lines", "approved"]) },
   { name: "find_vendors", description: "Find active Retale vendors by name or ID.", inputSchema: object({ search, ...paging }) },
   { name: "list_reorder_suggestions", description: "Read existing open reorder suggestions, optionally for one vendor. Includes the stock snapshot and scan date.", inputSchema: object({ vendorId: id, search, ...paging }) },
   { name: "draft_rfq", description: "Preview a request for quotation from notes or selected source IDs with Retale's configured model. Supply at least one input. Preview does not send or save an RFQ.", inputSchema: object({ notes: string(20000), requisitionItemIds: array(id, 250), reorderSuggestionIds: array(id, 250) }) },
@@ -225,6 +240,16 @@ async function messagePricelist(client: CastClient, id: unknown, revision: unkno
 
 export async function callTool(name: string, args: Args, client: CastClient): Promise<unknown> {
   switch (name) {
+    case "search_inventory":
+      return searchInventory(client, args as Parameters<typeof searchInventory>[1]);
+    case "find_inventory_locations":
+      return findInventoryLocations(client, args);
+    case "preview_stock_transfer":
+      return previewTransfer(client, args as Parameters<typeof previewTransfer>[1]);
+    case "approve_stock_transfer":
+      return approveTransfer(client, String(args.reviewToken));
+    case "approve_stock_count":
+      return approveStockCount(client, args as Parameters<typeof approveStockCount>[1]);
     case "find_vendors": {
       const vendors = await findVendors(client);
       return page(vendors.filter(row => matches(args.search, row.id, row.name)), args);
