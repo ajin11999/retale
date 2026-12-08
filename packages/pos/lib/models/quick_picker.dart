@@ -33,12 +33,14 @@ class QuickPickGroup {
     required this.labelEn,
     required this.labelId,
     required this.items,
+    this.sections = const [],
   });
 
   final String key;
   final String labelEn;
   final String labelId;
   final List<QuickPickItem> items;
+  final List<QuickPickSection> sections;
 
   String labelFor(String locale) => locale == 'id' ? labelId : labelEn;
 
@@ -46,10 +48,30 @@ class QuickPickGroup {
     key: json['key'] as String,
     labelEn: json['labelEn'] as String,
     labelId: json['labelId'] as String,
+    sections: (json['sections'] as List<dynamic>? ?? const [])
+        .map(
+          (section) =>
+              QuickPickSection.fromJson(section as Map<String, dynamic>),
+        )
+        .toList(growable: false),
     items: (json['items'] as List<dynamic>)
         .map((item) => QuickPickItem.fromJson(item as Map<String, dynamic>))
         .toList(growable: false),
   );
+}
+
+class QuickPickSection {
+  const QuickPickSection({required this.label, required this.variantIds});
+
+  final String label;
+  final Set<String> variantIds;
+
+  factory QuickPickSection.fromJson(Map<String, dynamic> json) =>
+      QuickPickSection(
+        label: json['label'] as String,
+        variantIds:
+            (json['variantIds'] as List<dynamic>).cast<String>().toSet(),
+      );
 }
 
 class QuickPickItem {

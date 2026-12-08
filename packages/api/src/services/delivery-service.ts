@@ -18,7 +18,8 @@ import { vendors } from "../db/schema/vendors.ts";
 import { db } from "../lib/db.ts";
 import { allocateProportional, isMoney, roundMoney } from "../lib/money.ts";
 import { PurchaseError } from "./purchase-service.ts";
-import { recordMovement } from "./stock-service.ts";
+import { stockMovements } from "../db/schema/stock.ts";
+import { activePreferredLocations, recordMovement } from "./stock-service.ts";
 import {
   postPurchaseOnAccount,
   reverseDeliveryCharges,
@@ -141,6 +142,7 @@ export async function createDelivery(
     biller?: string | null;
     /** Required for an arrival; must be absent for a transit hop. */
     targetLocationId?: string | null;
+    usePreferredLocations?: boolean;
     /** Set only when the delivery is a receiving check for a single purchase. */
     purchaseId?: string | null;
     createdByUserId: string;
@@ -151,17 +153,19 @@ export async function createDelivery(
   const kind = input.kind ?? "arrival";
   if (!input.date?.trim()) throw new DeliveryError("INVALID_INPUT", "date is required");
   if (kind === "transit") {
-    if (input.targetLocationId != null) {
-      throw new DeliveryError("INVALID_INPUT", "a transit delivery has no target location");
+    if (input.targetLocationId != null || input.usePreferredLocations) {
+      throw new DeliveryError("INVALID_INPUT", "a transit delivery has no stock destination");
     }
   } else {
-    if (input.targetLocationId == null) {
+    if (input.targetLocationId == null && !input.usePreferredLocations) {
       throw new DeliveryError("INVALID_INPUT", "an arrival delivery needs a target location");
     }
-    const location = await exec.query.locations.findFirst({
-      where: eq(locations.id, input.targetLocationId),
-    });
-    if (!location) throw new DeliveryError("LOCATION_NOT_FOUND");
+    if (input.targetLocationId != null) {
+      const location = await exec.query.locations.findFirst({
+        where: eq(locations.id, input.targetLocationId),
+      });
+      if (!location) throw new DeliveryError("LOCATION_NOT_FOUND");
+    }
   }
 
   const id = ulid();
@@ -171,6 +175,7 @@ export async function createDelivery(
     date: input.date,
     biller: input.biller ?? null,
     targetLocationId: input.targetLocationId ?? null,
+    usePreferredLocations: input.usePreferredLocations ?? false,
     purchaseId: input.purchaseId ?? null,
     createdByUserId: input.createdByUserId,
   });
@@ -180,35 +185,43 @@ export async function createDelivery(
 /** Edit the delivery header. Allowed only while the delivery is a draft. */
 export async function updateDelivery(
   id: string,
-  patch: { date?: string; biller?: string | null; targetLocationId?: string },
+  patch: { date?: string; biller?: string | null; targetLocationId?: string | null; usePreferredLocations?: boolean | null },
 ): Promise<Delivery> {
-  const delivery = await loadDelivery(id);
-  assertDraft(delivery);
+  return db.transaction(async (tx) => {
+    const [delivery] = await tx.select().from(purchaseDeliveries)
+      .where(eq(purchaseDeliveries.id, id)).for("update");
+    if (!delivery) throw new DeliveryError("DELIVERY_NOT_FOUND");
+    assertDraft(delivery);
 
-  if (patch.date !== undefined && !patch.date.trim()) {
-    throw new DeliveryError("INVALID_INPUT", "date cannot be blank");
-  }
-  if (patch.targetLocationId !== undefined) {
-    if (delivery.kind === "transit") {
-      throw new DeliveryError("INVALID_INPUT", "a transit delivery has no target location");
+    if (patch.date !== undefined && !patch.date.trim()) {
+      throw new DeliveryError("INVALID_INPUT", "date cannot be blank");
     }
-    const location = await db.query.locations.findFirst({
-      where: eq(locations.id, patch.targetLocationId),
-    });
-    if (!location) throw new DeliveryError("LOCATION_NOT_FOUND");
-  }
+    const usePreferredLocations = patch.usePreferredLocations ?? delivery.usePreferredLocations;
+    const targetLocationId = patch.targetLocationId === undefined ? delivery.targetLocationId : patch.targetLocationId;
+    if (delivery.kind === "transit" && (targetLocationId != null || usePreferredLocations)) {
+      throw new DeliveryError("INVALID_INPUT", "a transit delivery has no stock destination");
+    }
+    if (delivery.kind === "arrival" && !usePreferredLocations && targetLocationId == null) {
+      throw new DeliveryError("INVALID_INPUT", "an arrival delivery needs a target location");
+    }
+    if (patch.targetLocationId != null) {
+      const location = await tx.query.locations.findFirst({
+        where: eq(locations.id, patch.targetLocationId),
+      });
+      if (!location) throw new DeliveryError("LOCATION_NOT_FOUND");
+    }
 
-  await db
-    .update(purchaseDeliveries)
-    .set({
-      ...(patch.date !== undefined && { date: patch.date }),
-      ...(patch.biller !== undefined && { biller: patch.biller }),
-      ...(patch.targetLocationId !== undefined && {
-        targetLocationId: patch.targetLocationId,
-      }),
-    })
-    .where(eq(purchaseDeliveries.id, id));
-  return loadDelivery(id);
+    await tx
+      .update(purchaseDeliveries)
+      .set({
+        ...(patch.date !== undefined && { date: patch.date }),
+        ...(patch.biller !== undefined && { biller: patch.biller }),
+        targetLocationId,
+        usePreferredLocations,
+      })
+      .where(eq(purchaseDeliveries.id, id));
+    return loadDelivery(id, tx);
+  });
 }
 
 /** Discard a draft delivery. Its cost tree cascade-deletes. Drafts only. */
@@ -848,6 +861,8 @@ export interface CommitDeliveryOptions {
   acknowledgeUnmapped?: boolean;
   /** Allow committing an arrival when a delivered stock line has unitCostMinor <= 0. */
   acknowledgeZeroCost?: boolean;
+  /** Preserve the original destinations when re-posting a receipt during repricing. */
+  originalDestinations?: ReadonlyMap<string, string | null>;
   /** Optional audit reason / note forwarded to stock movements and AP ledger entries. */
   reason?: string | null;
 }
@@ -884,9 +899,8 @@ async function commitDeliveryTx(
   userId: string,
   opts?: CommitDeliveryOptions,
 ): Promise<Delivery> {
-  const delivery = await tx.query.purchaseDeliveries.findFirst({
-    where: eq(purchaseDeliveries.id, id),
-  });
+  const [delivery] = await tx.select().from(purchaseDeliveries)
+    .where(eq(purchaseDeliveries.id, id)).for("update");
   if (!delivery) throw new DeliveryError("DELIVERY_NOT_FOUND");
   if (delivery.status !== "draft") {
     throw new DeliveryError("NOT_DRAFT", "only a draft delivery can be committed");
@@ -964,7 +978,7 @@ async function commitDeliveryTx(
   }
 
   // --- Arrival ---
-  if (delivery.targetLocationId == null) {
+  if (delivery.targetLocationId == null && !delivery.usePreferredLocations) {
     throw new DeliveryError("INVALID_INPUT", "an arrival delivery needs a target location");
   }
 
@@ -1049,6 +1063,15 @@ async function commitDeliveryTx(
   // transit hops (0 for direct-shipped lines absent from the pool).
   const pool = await transitRateByPurchaseItem(tx, [...byItem.keys()]);
 
+  const preferences = delivery.usePreferredLocations
+    ? await activePreferredLocations(tx, [...lines.values()].flatMap(line => line.variantId ? [line.variantId] : []))
+    : new Map<string, string>();
+
+  const fallbackLocation = delivery.usePreferredLocations && delivery.targetLocationId
+    ? await tx.query.locations.findFirst({ where: eq(locations.id, delivery.targetLocationId) })
+    : undefined;
+  const fallback = fallbackLocation?.archivedAt ? null : delivery.targetLocationId;
+
   // 2 & 3. One purchase_receive movement per stock leaf; WAC recomputes
   // inside recordMovement. Non-stock lines (variantId null) are skipped.
   for (const leaf of leaves) {
@@ -1097,10 +1120,17 @@ async function commitDeliveryTx(
       continue;
     }
 
+    const originalDestination = opts?.originalDestinations?.get(pi.variantId);
+    const locationId = originalDestination === undefined
+      ? preferences.get(pi.variantId) ?? fallback
+      : originalDestination;
+    if (locationId == null && originalDestination === undefined) {
+      throw new DeliveryError("INVALID_INPUT", `Set a preferred location for ${v?.sku ?? pi.variantId} or choose a fallback location.`);
+    }
     await recordMovement(
       {
         variantId: pi.variantId,
-        locationId: delivery.targetLocationId,
+        locationId,
         type: "purchase_receive",
         qtyDelta: qty,
         unitCost,
@@ -1178,9 +1208,8 @@ async function cancelDeliveryTx(
   userId: string,
   reason?: string | null,
 ): Promise<Delivery> {
-  const delivery = await tx.query.purchaseDeliveries.findFirst({
-    where: eq(purchaseDeliveries.id, id),
-  });
+  const [delivery] = await tx.select().from(purchaseDeliveries)
+    .where(eq(purchaseDeliveries.id, id)).for("update");
   if (!delivery) throw new DeliveryError("DELIVERY_NOT_FOUND");
   if (delivery.status !== "delivered") {
     throw new DeliveryError("NOT_DELIVERED", "only a delivered delivery can be cancelled");
@@ -1207,56 +1236,31 @@ async function cancelDeliveryTx(
 
   const lines = await loadPurchaseItemsByIds(tx, [...byItem.keys()]);
 
-  // Batch-load the variants behind these lines for their fallback unit cost.
-  const variantIds = [
-    ...new Set(
-      [...lines.values()]
-        .map((pi) => pi.variantId)
-        .filter((v): v is string => v != null),
-    ),
-  ];
-  const variants = new Map<string, typeof productVariants.$inferSelect>();
-  if (variantIds.length > 0) {
-    const rows = await tx
-      .select()
-      .from(productVariants)
-      .where(inArray(productVariants.id, variantIds));
-    for (const v of rows) variants.set(v.id, v);
-  }
-
-  // non_stock variants never received stock — there is nothing to reverse,
-  // and their cost is left as-is (mirroring the "WAC not re-valued on cancel"
-  // rule). Identify them so the reversal loop can skip them.
-  const nonStockVariants = new Set<string>();
-  if (variantIds.length > 0) {
-    const rows = await tx
-      .select({ variantId: productVariants.id })
-      .from(productVariants)
-      .innerJoin(products, eq(products.id, productVariants.productId))
-      .where(and(inArray(productVariants.id, variantIds), eq(products.kind, "non_stock")));
-    for (const r of rows) nonStockVariants.add(r.variantId);
-  }
-
-  // Reverse the stock with non-cost-affecting outbound movements.
-  for (const leaf of leaves) {
-    const pi = lines.get(leaf.purchaseItemId as string);
-    if (!pi?.variantId) continue;
-    if (nonStockVariants.has(pi.variantId)) continue;
-    const variant = variants.get(pi.variantId);
-    await recordMovement(
-      {
-        variantId: pi.variantId,
-        locationId: delivery.targetLocationId,
-        type: "adjustment_out",
-        qtyDelta: -(leaf.qty as number),
-        unitCost: variant?.costMinor ?? 0,
-        refType: "purchase",
-        refId: delivery.id,
-        reason: reason ?? "delivery cancelled",
-        createdByUserId: userId,
-      },
-      tx,
-    );
+  // The ledger records the actual destination even if the preference changed.
+  const receipts = await tx.select({
+    variantId: stockMovements.variantId,
+    locationId: stockMovements.locationId,
+    qty: stockMovements.qtyDelta,
+    costMinor: productVariants.costMinor,
+  }).from(stockMovements)
+    .innerJoin(productVariants, eq(productVariants.id, stockMovements.variantId))
+    .where(and(
+      eq(stockMovements.refType, "purchase"),
+      eq(stockMovements.refId, id),
+      eq(stockMovements.type, "purchase_receive"),
+    ));
+  for (const receipt of receipts) {
+    await recordMovement({
+      variantId: receipt.variantId,
+      locationId: receipt.locationId,
+      type: "adjustment_out",
+      qtyDelta: -receipt.qty,
+      unitCost: receipt.costMinor,
+      refType: "purchase",
+      refId: delivery.id,
+      reason: reason ?? "delivery cancelled",
+      createdByUserId: userId,
+    }, tx);
   }
 
   // Roll back qty_delivered on each line.

@@ -1,5 +1,6 @@
 import {
   boolean,
+  customType,
   foreignKey,
   index,
   int,
@@ -15,6 +16,14 @@ import { productVariants } from "./products.ts";
 export const QUICK_PICK_DISPLAY_STYLES = ["badge", "photo"] as const;
 export const QUICK_PICK_BADGE_TONES = ["neutral", "yellow", "orange"] as const;
 
+export type QuickPickSection = { key: string; label: string; variantIds: string[] };
+
+const sectionLayout = customType<{ data: QuickPickSection[]; driverData: string | QuickPickSection[] }>({
+  dataType: () => "json",
+  toDriver: (sections) => JSON.stringify(sections),
+  fromDriver: (value) => typeof value === "string" ? JSON.parse(value) : value,
+});
+
 export const quickPickGroups = mysqlTable(
   "quick_pick_groups",
   {
@@ -24,6 +33,7 @@ export const quickPickGroups = mysqlTable(
     labelId: varchar({ length: 60 }).notNull(),
     sortOrder: int().notNull(),
     enabled: boolean().notNull().default(true),
+    sections: sectionLayout(),
     ...timestamps,
   },
   (t) => [

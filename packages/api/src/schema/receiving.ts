@@ -48,7 +48,7 @@ export const typeDefs = /* GraphQL */ `
 
   extend type Mutation {
     "Start a receiving check for a purchase, or resume the one already open."
-    startReceivingCheck(purchaseId: ID!, targetLocationId: ID!): PurchaseDelivery!
+    startReceivingCheck(purchaseId: ID!, targetLocationId: ID, usePreferredLocations: Boolean): PurchaseDelivery!
     "Upsert one counted line; qty 0 removes it. Save-as-you-go."
     setReceivingCheckLine(
       deliveryId: ID!
@@ -115,7 +115,7 @@ export const resolvers = {
   Mutation: {
     startReceivingCheck: async (
       _: unknown,
-      args: { purchaseId: string; targetLocationId: string },
+      args: { purchaseId: string; targetLocationId?: string | null; usePreferredLocations?: boolean | null },
       ctx: GraphQLContext,
     ) => {
       const viewer = await requirePermission(ctx, "delivery.draft");
@@ -123,6 +123,7 @@ export const resolvers = {
         return await receiving.startReceivingCheck({
           purchaseId: args.purchaseId,
           targetLocationId: args.targetLocationId,
+          usePreferredLocations: args.usePreferredLocations ?? false,
           userId: viewer.userId,
         });
       } catch (e) {

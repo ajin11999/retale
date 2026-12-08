@@ -64,6 +64,7 @@ class _ReconcileScreenState extends State<ReconcileScreen> {
   String? _selectedProductId;
   String? _lastScanHitId;
   bool _applying = false;
+  bool _usePreferredLocations = false;
 
   late final VoiceRecognizer _voice =
       widget.voiceRecognizer ?? SpeechToTextVoiceRecognizer();
@@ -102,7 +103,10 @@ class _ReconcileScreenState extends State<ReconcileScreen> {
   Future<ReconcileCatalogData> _defaultLoadCatalog(String locationId) async {
     final results = await Future.wait([
       GraphQLService.instance.query(Ops.locationStockLevels,
-          variables: {'locationId': locationId}),
+          variables: {
+            'locationId': locationId,
+            'usePreferredLocations': _usePreferredLocations,
+          }),
       GraphQLService.instance.query(Ops.productLabels),
       GraphQLService.instance.query(Ops.categories),
     ]);
@@ -148,6 +152,7 @@ class _ReconcileScreenState extends State<ReconcileScreen> {
           unit: variant['unit'] as String? ?? 'piece',
           qtyDecimals: variant['qtyDecimals'] as int? ?? 0,
           onHand: 0,
+          locationId: locationId,
           categoryId: categoryId,
         ));
       }
@@ -188,6 +193,10 @@ class _ReconcileScreenState extends State<ReconcileScreen> {
       if (mounted) setState(() => _loadError = e);
     }
   }
+
+  String _countLocation(StockLevel row) => _usePreferredLocations
+      ? '\n${row.preferredLocationName ?? widget.location.name}'
+      : '';
 
   // ── Local count bookkeeping ──────────────────────────────────────────────
 
@@ -566,12 +575,19 @@ class _ReconcileScreenState extends State<ReconcileScreen> {
     if (_applying) return;
     setState(() => _applying = true);
     try {
-      final lines = _counted.entries
-          .map((e) => {'variantId': e.key, 'countedQty': e.value})
-          .toList();
+      final lines = [
+        for (final row in _rows ?? <StockLevel>[])
+          if (_counted.containsKey(row.variantId))
+            {
+              'variantId': row.variantId,
+              'countedQty': _counted[row.variantId],
+              'expectedLocationId': row.locationId,
+            },
+      ];
       final data =
           await GraphQLService.instance.mutate(Ops.bulkAdjustStock, variables: {
         'locationId': widget.location.id,
+        'usePreferredLocations': _usePreferredLocations,
         'reason': reason,
         'lines': lines,
       });
@@ -636,7 +652,24 @@ class _ReconcileScreenState extends State<ReconcileScreen> {
         length: 2,
         child: Scaffold(
           appBar: AppBar(
-            title: Text('Count: ${widget.location.name}'),
+            title: Text(_usePreferredLocations
+                ? 'Count preferred locations'
+                : 'Count: ${widget.location.name}'),
+            actions: [
+              if (widget.loadCatalog == null)
+                IconButton(
+                  tooltip: _usePreferredLocations
+                      ? 'Count one location'
+                      : 'Count preferred locations',
+                  icon: Icon(_usePreferredLocations ? Icons.location_on : Icons.alt_route),
+                  onPressed: _counted.isNotEmpty || _rows == null || _applying
+                      ? null
+                      : () {
+                          setState(() => _usePreferredLocations = !_usePreferredLocations);
+                          _load();
+                        },
+                ),
+            ],
             bottom: PreferredSize(
               preferredSize: const Size.fromHeight(216),
               child: Column(
@@ -947,8 +980,8 @@ class _ReconcileScreenState extends State<ReconcileScreen> {
                     Expanded(
                       child: Text(
                         counted == null
-                            ? 'system ${_fmt(row.onHand)} · not counted'
-                            : 'system ${_fmt(row.onHand)} · counted ${_fmt(counted)}',
+                            ? 'system ${_fmt(row.onHand)} · not counted${_countLocation(row)}'
+                            : 'system ${_fmt(row.onHand)} · counted ${_fmt(counted)}${_countLocation(row)}',
                         style: theme.textTheme.bodySmall,
                       ),
                     ),
@@ -1014,8 +1047,8 @@ class _ReconcileScreenState extends State<ReconcileScreen> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(counted == null
-                  ? 'system ${_fmt(row.onHand)} · not counted'
-                  : 'counted ${_fmt(counted)} of ${_fmt(row.onHand)}'),
+                  ? 'system ${_fmt(row.onHand)} · not counted${_countLocation(row)}'
+                  : 'counted ${_fmt(counted)} of ${_fmt(row.onHand)}${_countLocation(row)}'),
               const SizedBox(height: 6),
               LinearProgressIndicator(
                 value: row.onHand <= 0

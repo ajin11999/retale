@@ -5,7 +5,7 @@ import '../../graphql/graphql_service.dart';
 import '../../graphql/operations.dart';
 import '../../models/models.dart';
 import '../../widgets/common.dart';
-import '../location_picker_screen.dart';
+import 'receiving_destination.dart';
 import 'receiving_screen.dart';
 
 /// Open purchase orders to receive against. Tapping one resumes its open
@@ -49,20 +49,14 @@ class _PoListScreenState extends State<PoListScreen> {
       ReceivingCheck? check =
           open == null ? null : ReceivingCheck.fromJson(open);
       if (check == null) {
-        // No draft yet: pick where the goods go, then start the check.
-        final location = await Navigator.of(context).push<LocationNode>(
-          MaterialPageRoute(
-            builder: (_) => const LocationPickerScreen(
-              title: 'Receive into which location?',
-            ),
-          ),
-        );
-        if (location == null || !mounted) return;
+        final destination = await chooseReceivingDestination(context);
+        if (destination == null || !mounted) return;
         final started = await GraphQLService.instance.mutate(
           Ops.startReceivingCheck,
           variables: {
             'purchaseId': purchase.id,
-            'targetLocationId': location.id,
+            'targetLocationId': destination.locationId,
+            'usePreferredLocations': destination.usePreferredLocations,
           },
         );
         check = ReceivingCheck.fromJson(

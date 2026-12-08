@@ -435,6 +435,27 @@
       "when": 1795744819442,
       "tag": "0061_quick_picker_custom_lists",
       "breakpoints": true
+    },
+    {
+      "idx": 62,
+      "version": "5",
+      "when": 1796432508970,
+      "tag": "0062_quick_picker_sections",
+      "breakpoints": true
+    },
+    {
+      "idx": 63,
+      "version": "5",
+      "when": 1796437196515,
+      "tag": "0063_location_grids",
+      "breakpoints": true
+    },
+    {
+      "idx": 64,
+      "version": "5",
+      "when": 1796472808799,
+      "tag": "0064_preferred_stock_destinations",
+      "breakpoints": true
     }
   ]
 }

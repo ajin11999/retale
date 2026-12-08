@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PreferredDestinationToggle from "$lib/components/locations/PreferredDestinationToggle.svelte";
   import { graphql } from "$houdini";
   import { goto } from "$app/navigation";
   import { page } from "$app/state";
@@ -21,6 +22,7 @@
         date
         biller
         targetLocationId
+        usePreferredLocations
         targetLocation { id name }
         purchaseId
         status
@@ -41,12 +43,14 @@
       $date: String!
       $biller: String
       $targetLocationId: ID
+      $usePreferredLocations: Boolean
       $kind: DeliveryKind
     ) {
       createDelivery(
         date: $date
         biller: $biller
         targetLocationId: $targetLocationId
+        usePreferredLocations: $usePreferredLocations
         kind: $kind
       ) {
         id
@@ -103,6 +107,7 @@
   let newDate = $state(today);
   let newBiller = $state("");
   let newTargetLocationId = $state("");
+  let usePreferredLocations = $state(false);
   let newKind = $state<"arrival" | "transit">("arrival");
   let busy = $state(false);
   let error = $state<string | null>(null);
@@ -112,12 +117,13 @@
     newDate = today;
     newBiller = "";
     newTargetLocationId = "";
+    usePreferredLocations = false;
     newKind = "arrival";
   }
 
   async function createDelivery() {
     if (!newDate) return;
-    if (newKind === "arrival" && !newTargetLocationId) return;
+    if (newKind === "arrival" && !newTargetLocationId && !usePreferredLocations) return;
     busy = true;
     error = null;
     try {
@@ -125,7 +131,8 @@
         date: newDate,
         biller: newBiller.trim() || null,
         // A transit note has no target location.
-        targetLocationId: newKind === "arrival" ? newTargetLocationId : null,
+        targetLocationId: newKind === "arrival" ? newTargetLocationId || null : null,
+        usePreferredLocations: newKind === "arrival" && usePreferredLocations,
         kind: newKind,
       });
       if (res.errors?.length) {
@@ -215,13 +222,14 @@
         </label>
         {#if newKind === "arrival"}
           <label class="space-y-1">
-            <span class="text-sm font-medium">{t("deliveries.targetLocation")}</span>
+            <span class="text-sm font-medium">{t(usePreferredLocations ? "stockDestination.fallback" : "deliveries.targetLocation")}</span>
             <Combobox
-              options={locationOptions}
+              options={usePreferredLocations ? [{ value: "", label: t("stockDestination.noFallback") }, ...locationOptions] : locationOptions}
               bind:value={newTargetLocationId}
               placeholder={t("deliveries.searchLocation")}
             />
           </label>
+          <PreferredDestinationToggle bind:checked={usePreferredLocations} optionalFallback disabled={busy} />
         {:else}
           <p class="self-center text-xs text-muted-foreground">
             {t("deliveries.transitHint")}
@@ -229,7 +237,7 @@
         {/if}
         <Button
           size="sm"
-          disabled={busy || !newDate || (newKind === "arrival" && !newTargetLocationId)}
+          disabled={busy || !newDate || (newKind === "arrival" && !newTargetLocationId && !usePreferredLocations)}
           onclick={createDelivery}>{t("deliveries.createDraft")}</Button
         >
         <Button variant="ghost" size="sm" disabled={busy} onclick={resetNew}>
@@ -274,7 +282,7 @@
               </td>
               <td class="px-4 py-2">{d.biller ?? "—"}</td>
               <td class="px-4 py-2"
-                >{(d.targetLocationId
+                >{d.usePreferredLocations ? t("stockDestination.preferred") : (d.targetLocationId
                   ? locationPaths.get(d.targetLocationId)
                   : null) ??
                   d.targetLocation?.name ??

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PreferredDestinationToggle from "$lib/components/locations/PreferredDestinationToggle.svelte";
   import Combobox from "$lib/components/ui/combobox.svelte";
   import NumericInput from "$lib/components/ui/numeric-input.svelte";
   import { graphql } from "$houdini";
@@ -19,6 +20,7 @@
       stockTransfer(id: $id) {
         id
         targetLocationId
+        usePreferredLocations
         status
         notes
         dispatchedAt
@@ -29,6 +31,7 @@
         items {
           id
           sourceLocationId
+          destinationLocationId
           variantId
           qty
           snapshotSku
@@ -64,8 +67,8 @@
   `);
 
   const ReceiveTransfer = graphql(`
-    mutation ConsoleReceiveStockTransfer($id: ID!) {
-      receiveStockTransfer(id: $id) {
+    mutation ConsoleReceiveStockTransfer($id: ID!, $usePreferredLocations: Boolean) {
+      receiveStockTransfer(id: $id, usePreferredLocations: $usePreferredLocations) {
         id
         status
       }
@@ -120,7 +123,7 @@
   
   const locationOptions = $derived(
     locations
-      .filter((l) => l.id !== transfer?.targetLocationId)
+      .filter((l) => transfer?.usePreferredLocations || l.id !== transfer?.targetLocationId)
       .map((l) => ({ value: l.id, label: locationName(l.id) })),
   );
 
@@ -208,10 +211,13 @@
     }
   }
 
+  let receivePreferred = $state(false);
+  $effect(() => { receivePreferred = transfer?.usePreferredLocations ?? false; });
+
   async function receive() {
     if (!transfer) return;
     if (!confirm(t("transferDetail.confirmReceive"))) return;
-    if (await run(() => ReceiveTransfer.mutate({ id: transfer.id }))) {
+    if (await run(() => ReceiveTransfer.mutate({ id: transfer.id, usePreferredLocations: receivePreferred }))) {
       feedback = { ok: true, text: t("transferDetail.receiveSuccess") };
       await refetch();
     }
@@ -253,7 +259,7 @@
   let newSectionSourceId = $state("");
   function addSection() {
     console.log("addSection called with:", newSectionSourceId);
-    if (newSectionSourceId && transfer?.targetLocationId !== newSectionSourceId) {
+    if (newSectionSourceId && (transfer?.usePreferredLocations || transfer?.targetLocationId !== newSectionSourceId)) {
       if (!activeSourceSections.includes(newSectionSourceId)) {
         activeSourceSections = [...activeSourceSections, newSectionSourceId];
         console.log("Added to activeSourceSections:", activeSourceSections);
@@ -414,6 +420,7 @@
           onclick={cancel}>{t("common.cancel")}</Button
         >
       {:else if transfer.status === "in_transit"}
+        <PreferredDestinationToggle bind:checked={receivePreferred} disabled={busy || !canReceive} />
         <Button size="sm" disabled={busy || !canReceive} onclick={receive}>
           {t("transferDetail.receive")}
         </Button>
@@ -492,7 +499,12 @@
               <tbody>
                 {#each section.items as i (i.id)}
                   <tr class="border-b last:border-0 hover:bg-muted/40">
-                    <td class="py-1.5">{variantLabel(i)}</td>
+                    <td class="py-1.5">
+                      {variantLabel(i)}
+                      {#if i.destinationLocationId}
+                        <span class="block text-xs text-muted-foreground">{locationName(i.destinationLocationId)}</span>
+                      {/if}
+                    </td>
                     <td class="py-1.5 text-right">{i.qty}</td>
                     {#if transfer.status === "draft" && canEdit}
                       <td class="py-1.5 text-right">
@@ -545,7 +557,7 @@
           <div class="flex gap-2">
             <div class="flex-1 max-w-sm">
               <Combobox
-                options={locationOptions.filter(l => l.value !== transfer.targetLocationId)}
+                options={locationOptions}
                 bind:value={newSectionSourceId}
                 placeholder={t("transfers.searchSourceLocation")}
               />

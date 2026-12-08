@@ -78,20 +78,27 @@ class Ops {
   static const openReceivingCheck = '''
     query OpenReceivingCheck(\$purchaseId: ID!) {
       openReceivingCheck(purchaseId: \$purchaseId) {
-        id targetLocationId status
+        id targetLocationId usePreferredLocations status
       }
     }
   ''';
 
   /// Start (or resume) the one draft check per purchase; location fixed up front.
   static const startReceivingCheck = '''
-    mutation StartReceivingCheck(\$purchaseId: ID!, \$targetLocationId: ID!) {
-      startReceivingCheck(purchaseId: \$purchaseId, targetLocationId: \$targetLocationId) {
-        id targetLocationId status
+    mutation StartReceivingCheck(\$purchaseId: ID!, \$targetLocationId: ID, \$usePreferredLocations: Boolean) {
+      startReceivingCheck(purchaseId: \$purchaseId, targetLocationId: \$targetLocationId, usePreferredLocations: \$usePreferredLocations) {
+        id targetLocationId usePreferredLocations status
       }
     }
   ''';
 
+  static const updateReceivingDestination = '''
+    mutation UpdateReceivingDestination(\$id: ID!, \$targetLocationId: ID, \$usePreferredLocations: Boolean!) {
+      updateDelivery(id: \$id, targetLocationId: \$targetLocationId, usePreferredLocations: \$usePreferredLocations) {
+        id targetLocationId usePreferredLocations status
+      }
+    }
+  ''';
   /// Every purchase line with ordered / delivered / remaining and the draft qty.
   static const receivingCheckLines = '''
     query ReceivingCheckLines(\$purchaseId: ID!) {
@@ -126,7 +133,7 @@ class Ops {
     query ProductLabels {
       products(includeArchived: true) {
         id name categoryId archivedAt
-        variants { id sku label barcode unit qtyDecimals }
+        variants { id sku label barcode unit qtyDecimals preferredLocationId }
       }
     }
   ''';
@@ -145,15 +152,15 @@ class Ops {
   static const openTransfers = '''
     query OpenTransfers {
       stockTransfers {
-        id targetLocationId createdAt notes status
+        id targetLocationId usePreferredLocations createdAt notes status
         items { id variantId sourceLocationId qty }
       }
     }
   ''';
 
   static const receiveStockTransfer = '''
-    mutation ReceiveStockTransfer(\$id: ID!) {
-      receiveStockTransfer(id: \$id) {
+    mutation ReceiveStockTransfer(\$id: ID!, \$usePreferredLocations: Boolean) {
+      receiveStockTransfer(id: \$id, usePreferredLocations: \$usePreferredLocations) {
         id status
       }
     }
@@ -174,9 +181,9 @@ class Ops {
 
   /// Every variant stocked at a location, including zero-onHand rows.
   static const locationStockLevels = '''
-    query LocationStockLevels(\$locationId: ID) {
-      locationStockLevels(locationId: \$locationId) {
-        variantId productId productName sku label barcode unit qtyDecimals onHand
+    query LocationStockLevels(\$locationId: ID, \$usePreferredLocations: Boolean) {
+      locationStockLevels(locationId: \$locationId, usePreferredLocations: \$usePreferredLocations) {
+        variantId productId productName sku label barcode unit qtyDecimals onHand locationId preferredLocationName
       }
     }
   ''';
@@ -184,8 +191,8 @@ class Ops {
   /// Reconcile counted lines to absolute values in one transaction.
   /// Only touched lines are sent; returns how many actually changed.
   static const bulkAdjustStock = '''
-    mutation BulkAdjustStock(\$locationId: ID, \$reason: String!, \$lines: [BulkStockCountInput!]!) {
-      bulkAdjustStock(locationId: \$locationId, reason: \$reason, lines: \$lines)
+    mutation BulkAdjustStock(\$locationId: ID, \$usePreferredLocations: Boolean, \$reason: String!, \$lines: [BulkStockCountInput!]!) {
+      bulkAdjustStock(locationId: \$locationId, usePreferredLocations: \$usePreferredLocations, reason: \$reason, lines: \$lines)
     }
   ''';
 }

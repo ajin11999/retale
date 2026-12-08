@@ -24,6 +24,7 @@
         revision maxVariants
         groups {
           key labelEn labelId enabled
+          sections { key label variantIds }
           items {
             variantId eligible displayStyle badgeText badgeTone tileLabel
             variant { id productName sku label priceMinor thumbnailUrl }
@@ -45,6 +46,7 @@
         revision maxVariants
         groups {
           key labelEn labelId enabled
+          sections { key label variantIds }
           items {
             variantId eligible displayStyle badgeText badgeTone tileLabel
             variant { id productName sku label priceMinor thumbnailUrl }
@@ -57,9 +59,11 @@
   type Config = QuickPickerLayout$result["quickPickerConfig"];
   type Group = Config["groups"][number];
   type Item = Group["items"][number];
+  type DraftSection = Pick<Group["sections"][number], "key" | "label">;
   type Variant = QuickPickerSkuSearch$result["quickPickerVariantSearch"][number];
   type DraftItem = Pick<Item, "variantId" | "variant" | "eligible"> & {
     id: string;
+    sectionKey: string;
     displayStyle: Item["displayStyle"];
     badgeText: string;
     badgeTone: Item["badgeTone"];
@@ -70,6 +74,7 @@
     labelEn: string;
     labelId: string;
     enabled: boolean;
+    sections: DraftSection[];
     items: DraftItem[];
   };
 
@@ -93,7 +98,7 @@
   let newListInput = $state<HTMLInputElement | null>(null);
   let editId = $state<string | null>(null);
   let brokenPhotoUrl = $state<string | null>(null);
-  let sortingItems = $state<DraftItem[] | null>(null);
+  let sortingItems = $state<{ sectionKey: string; items: DraftItem[] } | null>(null);
   let dirty = $state(false);
   let loading = $state(false);
   let saving = $state(false);
@@ -149,15 +154,22 @@
   function applyLayout(config: Config) {
     revision = config.revision;
     maxVariants = config.maxVariants;
-    groups = config.groups.map((group) => ({
-      ...group,
-      items: group.items.map((item) => ({
-        ...item,
-        id: item.variantId,
-        badgeText: item.badgeText ?? "",
-        tileLabel: item.tileLabel ?? "",
-      })),
-    }));
+    groups = config.groups.map((group) => {
+      const sectionKeys = new Map(group.sections.flatMap((section) =>
+        section.variantIds.map((id) => [id, section.key] as const)
+      ));
+      return {
+        ...group,
+        sections: group.sections.map(({ key, label }) => ({ key, label })),
+        items: group.items.map((item) => ({
+          ...item,
+          id: item.variantId,
+          sectionKey: sectionKeys.get(item.variantId) ?? "",
+          badgeText: item.badgeText ?? "",
+          tileLabel: item.tileLabel ?? "",
+        })),
+      };
+    });
     if (!groups.some((group) => group.key === activeKey)) {
       selectGroup(groups[0]?.key ?? "");
     }
@@ -221,7 +233,7 @@
     const name = newListName.trim();
     if (!name) return;
     const key = crypto.randomUUID();
-    groups.push({ key, labelEn: name, labelId: name, enabled: true, items: [] });
+    groups.push({ key, labelEn: name, labelId: name, enabled: true, sections: [], items: [] });
     addingList = false;
     selectGroup(key);
     markDirty();
@@ -243,7 +255,7 @@
   function addVariant(group: DraftGroup, variant: Variant) {
     if (!canAdd(group, variant)) return;
     group.items.push({
-      id: variant.id, variantId: variant.id, variant, eligible: true,
+      id: variant.id, variantId: variant.id, variant, eligible: true, sectionKey: "",
       displayStyle: group.key === "lubricants" && variant.thumbnailUrl ? "photo" : "badge",
       badgeTone: "neutral", badgeText: "", tileLabel: "",
     });
@@ -251,11 +263,34 @@
     markDirty();
   }
 
-  function finishSort(group: DraftGroup, event: CustomEvent<DndEvent<DraftItem>>) {
+  async function addSection(group: DraftGroup) {
+    const key = crypto.randomUUID();
+    group.sections.push({ key, label: "" });
+    markDirty();
+    await tick();
+    document.getElementById(`quick-picker-section-${key}`)?.focus();
+  }
+
+  function removeSection(group: DraftGroup, index: number) {
+    const [section] = group.sections.splice(index, 1);
+    for (const item of group.items) {
+      if (item.sectionKey === section.key) item.sectionKey = "";
+    }
+    markDirty();
+  }
+
+  function moveSku(group: DraftGroup, items: DraftItem[], index: number, offset: number) {
+    const from = group.items.indexOf(items[index]);
+    const to = group.items.indexOf(items[index + offset]);
+    move(group.items, from, to - from);
+  }
+
+  function finishSort(group: DraftGroup, sectionKey: string, event: CustomEvent<DndEvent<DraftItem>>) {
     sortingItems = null;
+    const previous = group.items.filter((item) => item.sectionKey === sectionKey);
     const sorted = event.detail.items;
-    if (sorted.length === group.items.length && sorted.some((item, index) => item.id !== group.items[index]?.id)) {
-      group.items = sorted;
+    if (sorted.length === previous.length && sorted.some((item, index) => item.id !== previous[index].id)) {
+      group.items = [...group.items.filter((item) => item.sectionKey !== sectionKey), ...sorted];
       markDirty();
     }
   }
@@ -268,8 +303,12 @@
       const result = await SaveLayout.mutate({
         posId,
         expectedRevision: revision,
-        groups: groups.map(({ key, labelEn, labelId, enabled, items }) => ({
+        groups: groups.map(({ key, labelEn, labelId, enabled, sections, items }) => ({
           key, labelEn, labelId, enabled,
+          sections: sections.map((section) => ({
+            ...section,
+            variantIds: items.filter((item) => item.sectionKey === section.key).map((item) => item.variantId),
+          })),
           items: items.map(({ variantId, displayStyle, badgeText, badgeTone, tileLabel }) => ({
             variantId, displayStyle, badgeText, badgeTone, tileLabel,
           })),
@@ -431,42 +470,80 @@
             {/if}
           </div>
 
-          {#if group.items.length === 0}
-            <p class="rounded-md border border-dashed p-4 text-sm text-muted-foreground">{t("quickPicker.emptyTab")}</p>
-          {:else}
-            {#key group.key}
+          {#snippet skuList(sectionKey: string, label: string)}
+            {@const items = group.items.filter((item) => item.sectionKey === sectionKey)}
+            {@const shownItems = sortingItems?.sectionKey === sectionKey ? sortingItems.items : items}
+            {#if shownItems.length}
               <ol
-                aria-label={t("quickPicker.picks")}
+                aria-label={label}
                 class="space-y-1"
-                use:dragHandleZone={{ items: sortingItems ?? group.items, dragDisabled: saving || loading || group.items.length < 2 }}
-                onconsider={(event) => { sortingItems = event.detail.items; }}
-                onfinalize={(event) => finishSort(group, event)}
+                use:dragHandleZone={{ items: shownItems, type: `quick-picker-${sectionKey}`, dragDisabled: saving || loading || items.length < 2 }}
+                onconsider={(event) => { sortingItems = { sectionKey, items: event.detail.items }; }}
+                onfinalize={(event) => finishSort(group, sectionKey, event)}
               >
-                {#each sortingItems ?? group.items as item, index (item.id)}
+                {#each shownItems as item, index (item.id)}
                   <li class="flex flex-wrap items-center gap-1 rounded-md border bg-background px-2 py-1.5 sm:flex-nowrap" aria-label={item.variant.sku}>
-                    <button class="p-1 text-muted-foreground disabled:opacity-30" type="button" use:dragHandle disabled={group.items.length < 2} aria-label={t("quickPicker.drag", { sku: item.variant.sku })}>
+                    <button class="p-1 text-muted-foreground disabled:opacity-30" type="button" use:dragHandle disabled={items.length < 2} aria-label={t("quickPicker.drag", { sku: item.variant.sku })}>
                       <GripVertical class="size-4" />
                     </button>
                     <div class="min-w-32 flex-1 break-words text-sm">
                       <div class="font-medium">{variantName(item.variant)}</div>
                       <div class="font-mono text-xs text-muted-foreground">{item.variant.sku}</div>
                     </div>
+                    {#if group.sections.length}
+                      <select class={`${selectClass} max-w-36`} bind:value={item.sectionKey} aria-label={t("quickPicker.skuSection", { sku: item.variant.sku })} disabled={sortingItems !== null} onchange={markDirty}>
+                        <option value="">{t("quickPicker.unsectioned")}</option>
+                        {#each group.sections as section (section.key)}
+                          <option value={section.key}>{section.label || t("quickPicker.sectionName")}</option>
+                        {/each}
+                      </select>
+                    {/if}
                     {#if !item.eligible}<span class="rounded border px-2 py-0.5 text-xs text-destructive">{t("quickPicker.unavailable")}</span>{/if}
                     <Button type="button" size="sm" variant={editId === item.id ? "outline" : "ghost"} aria-pressed={editId === item.id} aria-label={t("quickPicker.editSku", { sku: item.variant.sku })} onclick={() => { editId = editId === item.id ? null : item.id; }}>
                       {t("quickPicker.editTile")}
                     </Button>
-                    <IconButton icon={ArrowUp} label={t("quickPicker.skuUp", { sku: item.variant.sku })} disabled={index === 0 || sortingItems !== null} onclick={() => move(group.items, index, -1)} />
-                    <IconButton icon={ArrowDown} label={t("quickPicker.skuDown", { sku: item.variant.sku })} disabled={index === group.items.length - 1 || sortingItems !== null} onclick={() => move(group.items, index, 1)} />
+                    <IconButton icon={ArrowUp} label={t("quickPicker.skuUp", { sku: item.variant.sku })} disabled={index === 0 || sortingItems !== null} onclick={() => moveSku(group, items, index, -1)} />
+                    <IconButton icon={ArrowDown} label={t("quickPicker.skuDown", { sku: item.variant.sku })} disabled={index === items.length - 1 || sortingItems !== null} onclick={() => moveSku(group, items, index, 1)} />
                     <IconButton icon={Trash2} variant="destructive" label={t("quickPicker.removeSku", { sku: item.variant.sku })} disabled={sortingItems !== null} onclick={() => {
-                      group.items.splice(index, 1);
+                      group.items = group.items.filter((row) => row.id !== item.id);
                       if (editId === item.id) editId = null;
                       markDirty();
                     }} />
                   </li>
                 {/each}
               </ol>
-            {/key}
+            {/if}
+          {/snippet}
+
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="text-sm font-semibold">{t("quickPicker.picks")}</h3>
+            <Button type="button" size="sm" variant="outline" disabled={sortingItems !== null || group.sections.length >= maxVariants} onclick={() => addSection(group)}>
+              <Plus class="size-4" aria-hidden="true" />{t("quickPicker.newSection")}
+            </Button>
+          </div>
+          {#if group.items.length === 0}
+            <p class="rounded-md border border-dashed p-4 text-sm text-muted-foreground">{t("quickPicker.emptyTab")}</p>
           {/if}
+          {#key group.key}
+            {#if group.sections.length && group.items.some((item) => !item.sectionKey)}
+              <h4 class="text-sm font-medium text-muted-foreground">{t("quickPicker.unsectioned")}</h4>
+            {/if}
+            {@render skuList("", t(group.sections.length ? "quickPicker.unsectioned" : "quickPicker.picks"))}
+            {#each group.sections as section, index (section.key)}
+              <div class="grid gap-2 rounded-md border p-3">
+                <div class="flex flex-wrap items-end gap-2">
+                  <label class="grid min-w-32 flex-1 gap-1 text-sm">
+                    {t("quickPicker.sectionName")}
+                    <Input id={`quick-picker-section-${section.key}`} bind:value={section.label} maxlength={60} required oninput={markDirty} />
+                  </label>
+                  <IconButton icon={ArrowUp} label={t("quickPicker.sectionUp")} disabled={index === 0 || sortingItems !== null} onclick={() => move(group.sections, index, -1)} />
+                  <IconButton icon={ArrowDown} label={t("quickPicker.sectionDown")} disabled={index === group.sections.length - 1 || sortingItems !== null} onclick={() => move(group.sections, index, 1)} />
+                  <IconButton icon={Trash2} variant="destructive" label={t("quickPicker.removeSection")} disabled={sortingItems !== null} onclick={() => removeSection(group, index)} />
+                </div>
+                {@render skuList(section.key, section.label || t("quickPicker.sectionName"))}
+              </div>
+            {/each}
+          {/key}
 
           {#if editedItem}
             {@const item = editedItem}

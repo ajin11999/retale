@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#142133">
+  <title>Location Studio · Retale</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='8' fill='%23142133'/%3E%3Cpath fill='%236ee1d5' d='M7 8h12v11H7zm15 0h11v11H22zM7 22h12v11H7z'/%3E%3Cpath fill='%236ee1d5' opacity='.55' d='M22 22h11v11H22z'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><path d="M3 3h11v11H3zM18 3h11v11H18zM3 18h11v11H3z" fill="currentColor"/><path d="M18 18h11v11H18z" stroke="currentColor" stroke-width="2.5" stroke-dasharray="5 2.5"/></svg></span><span>Location Studio</span></div>
+      <nav class="topnav" aria-label="Workspace views"><button class="active" data-action="map-view" aria-current="page"><i data-icon="map"></i> Map workspace</button><button data-action="catalog-view"><i data-icon="boxes"></i> Variants</button></nav>
+      <div class="top-state"><span id="save-state"><i data-icon="local"></i> Local preview</span><button class="icon-btn" data-action="guide" aria-label="Workspace guide" title="Workspace guide"><i data-icon="help"></i></button></div>
+    </header>
+    <main class="workspace" id="workspace">
+      <aside class="sidebar" aria-label="Locations">
+        <div class="panel-heading"><h2>Locations</h2><div class="action-group"><button class="icon-btn" aria-label="Create top-level location" title="Create top-level location" data-action="new-root"><i data-icon="plus"></i></button><button class="icon-btn mobile-only" data-action="close-panels" aria-label="Close locations"><i data-icon="close"></i></button></div></div>
+        <label class="filter"><i data-icon="search"></i><input id="tree-search" type="search" placeholder="Find a location" aria-label="Find a location"></label>
+        <div class="tree" id="tree"></div>
+        <div class="sidebar-foot"><i data-icon="layers"></i><span id="tree-total"></span></div>
+      </aside>
+      <section class="stage" aria-label="Location map">
+        <header class="stage-header">
+          <nav class="breadcrumbs" id="breadcrumbs" aria-label="Location path"></nav>
+          <div class="heading-row"><div class="heading-copy"><h1 id="grid-title"></h1><div class="stage-meta" id="grid-meta"></div></div>
+          <div class="action-group"><button class="icon-btn mobile-only" data-action="show-tree" aria-label="Show locations"><i data-icon="tree"></i></button><button class="icon-btn mobile-inspector" data-action="show-inspector" aria-label="Show location details"><i data-icon="panel"></i></button><button class="btn primary" data-action="add"><i data-icon="plus"></i> Add location</button></div></div>
+        </header>
+        <div class="canvas-region">
+          <div id="canvas" class="canvas" aria-label="Interactive location grid"></div>
+          <div class="tools" role="toolbar" aria-label="Map tools">
+            <button class="tool" data-tool="select" title="Select (V)" aria-label="Select"><i data-icon="pointer"></i></button><button class="tool" data-tool="pan" title="Pan (H or hold Space)" aria-label="Pan"><i data-icon="hand"></i></button><button class="tool" data-tool="move" title="Move location (M)" aria-label="Move location"><i data-icon="move"></i></button><span class="tool-divider"></span><button class="tool" data-tool="draw" title="Draw footprint (D)" aria-label="Draw footprint"><i data-icon="draw"></i></button><button class="tool" data-tool="erase" title="Erase footprint cells (E)" aria-label="Erase cells"><i data-icon="erase"></i></button>
+          </div>
+          <div class="history-tools tools" role="toolbar" aria-label="Edit history"><button class="tool" data-action="undo" title="Undo (Ctrl/Cmd Z)" aria-label="Undo"><i data-icon="undo"></i></button><button class="tool" data-action="redo" title="Redo" aria-label="Redo"><i data-icon="redo"></i></button></div>
+          <div id="empty-grid" class="empty-grid" hidden><i data-icon="grid"></i><strong>Empty grid</strong><span>Add a location to draw its footprint here.</span></div>
+          <div class="coordinate"><i data-icon="crosshair"></i><span id="coordinate">X 0 &nbsp; Y 0</span></div>
+          <div class="map-zoom"><button data-action="zoom-out" aria-label="Zoom out" title="Zoom out"><i data-icon="minus"></i></button><span class="zoom-label" id="zoom-label">100%</span><button data-action="zoom-in" aria-label="Zoom in" title="Zoom in"><i data-icon="plus"></i></button><span class="tool-divider"></span><button data-action="fit" aria-label="Fit locations in view" title="Fit locations in view"><i data-icon="fit"></i></button></div>
+          <div class="draft-bar" id="draft-bar" hidden></div>
+        </div>
+        <footer class="stage-footer"><span id="map-hint"></span><button class="icon-btn" data-action="toggle-grid" aria-label="Toggle grid lines" title="Toggle grid lines"><i data-icon="grid"></i></button></footer>
+      </section>
+      <aside class="inspector" aria-label="Location details">
+        <div class="panel-heading"><h2>Location details</h2><button class="icon-btn mobile-inspector" data-action="close-panels" aria-label="Close details"><i data-icon="close"></i></button><span class="desktop-detail-icon" aria-hidden="true"><i data-icon="panel"></i></span></div>
+        <div class="inspector-content" id="inspector"></div>
+      </aside>
+      <button class="drawer-shade" data-action="close-panels" aria-label="Close panel"></button>
+    </main>
+    <section class="catalog" id="catalog" aria-label="Variants" hidden>
+      <div class="catalog-head"><div><h1>Variants</h1><p>Manage each variant’s preferred location.</p></div><label class="filter catalog-filter"><i data-icon="search"></i><input type="search" id="variant-search" placeholder="Find by name or SKU" aria-label="Find variant by name or SKU"></label></div>
+      <div class="table-wrap"><table class="catalog-table"><thead><tr><th>Variant</th><th>SKU</th><th>Preferred location</th><th><span class="sr-only">Actions</span></th></tr></thead><tbody id="catalog-rows"></tbody></table></div>
+    </section>
+  </div>
+  <dialog class="modal" id="modal"></dialog>
+  <div class="toast" id="toast" role="status" hidden></div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

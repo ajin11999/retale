@@ -81,33 +81,99 @@ class QuickPickerGrid extends StatelessWidget {
                       final scaledText = MediaQuery.textScalerOf(
                         context,
                       ).scale(16);
-                      return GridView.builder(
-                        key: PageStorageKey('quick-picker-${group.key}'),
-                        padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
-                        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                          crossAxisCount: columns,
-                          mainAxisExtent:
-                              120 +
-                              (scaledText - 16).clamp(0.0, 32.0).toDouble() * 4,
-                          crossAxisSpacing: 8,
-                          mainAxisSpacing: 8,
-                        ),
-                        itemCount: group.items.length,
-                        itemBuilder: (context, index) {
-                          final item = group.items[index];
-                          final match = findVariant(item.variantId);
-                          final sellable =
-                              match != null &&
-                              match.product.kind == 'physical' &&
-                              match.variant.unit == 'piece';
-                          return _QuickPickTile(
-                            key: ValueKey(item.variantId),
-                            item: item,
-                            catalogVariant: match,
-                            quantity: quantities[item.variantId] ?? 0,
-                            onTap: sellable ? () => onAdd(match) : null,
+                      final gridDelegate =
+                          SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: columns,
+                            mainAxisExtent:
+                                120 +
+                                (scaledText - 16).clamp(0.0, 32.0).toDouble() *
+                                    4,
+                            crossAxisSpacing: 8,
+                            mainAxisSpacing: 8,
                           );
-                        },
+                      final assignedIds = {
+                        for (final section in group.sections)
+                          ...section.variantIds,
+                      };
+                      final rows = [
+                        (
+                          label: null,
+                          items:
+                              group.items
+                                  .where(
+                                    (item) =>
+                                        !assignedIds.contains(item.variantId),
+                                  )
+                                  .toList(),
+                        ),
+                        for (final section in group.sections)
+                          (
+                            label: section.label,
+                            items:
+                                group.items
+                                    .where(
+                                      (item) => section.variantIds.contains(
+                                        item.variantId,
+                                      ),
+                                    )
+                                    .toList(),
+                          ),
+                      ];
+                      return CustomScrollView(
+                        key: PageStorageKey('quick-picker-${group.key}'),
+                        slivers: [
+                          for (final row in rows.where(
+                            (row) => row.items.isNotEmpty,
+                          )) ...[
+                            if (row.label case final label?)
+                              SliverToBoxAdapter(
+                                child: Padding(
+                                  padding: const EdgeInsets.fromLTRB(
+                                    12,
+                                    8,
+                                    12,
+                                    0,
+                                  ),
+                                  child: Semantics(
+                                    header: true,
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          label,
+                                          style: theme.textTheme.titleSmall,
+                                        ),
+                                        const Divider(),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            SliverPadding(
+                              padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+                              sliver: SliverGrid.builder(
+                                gridDelegate: gridDelegate,
+                                itemCount: row.items.length,
+                                itemBuilder: (context, index) {
+                                  final item = row.items[index];
+                                  final match = findVariant(item.variantId);
+                                  final sellable =
+                                      match != null &&
+                                      match.product.kind == 'physical' &&
+                                      match.variant.unit == 'piece';
+                                  return _QuickPickTile(
+                                    key: ValueKey(item.variantId),
+                                    item: item,
+                                    catalogVariant: match,
+                                    quantity: quantities[item.variantId] ?? 0,
+                                    onTap: sellable ? () => onAdd(match) : null,
+                                  );
+                                },
+                              ),
+                            ),
+                          ],
+                        ],
                       );
                     },
                   ),

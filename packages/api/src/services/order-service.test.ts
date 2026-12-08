@@ -800,6 +800,29 @@ describe("returns", () => {
     expect(payments[0]!.amountMinor).toBe(-3000);
   });
 
+  test("a POS return can restock at the variant's preferred location", async () => {
+    const sessionId = await seedSession("P1");
+    const variantId = await seedVariant({ priceMinor: 1000, stockQty: 100 });
+    const preferred = ulid();
+    await db.insert(locations).values({ id: preferred, name: "Returns shelf" });
+    await db.update(productVariants).set({ preferredLocationId: preferred }).where(eq(productVariants.id, variantId));
+    const order = await createPosOrder({
+      posSessionId: sessionId,
+      items: [{ variantId, qty: 3 }],
+      payments: [{ amountMinor: 3000 }],
+      createdByUserId: userId,
+    });
+    const [line] = await listOrderItems(order.id);
+    await createReturn({
+      originalOrderId: order.id, posSessionId: sessionId,
+      items: [{ orderItemId: line!.id, qty: 3 }],
+      refundMethod: "cash", createdByUserId: userId, usePreferredLocations: true,
+    });
+    const rows = await db.select().from(stockLocations).where(eq(stockLocations.variantId, variantId));
+    expect(rows.find(row => row.locationId === preferred)?.qty).toBe(3);
+    expect(await stockOf(variantId)).toBe(100);
+  });
+
   test("partial returns accumulate and over-returning is rejected", async () => {
     const sessionId = await seedSession("P1");
     const variantId = await seedVariant({ priceMinor: 1000, stockQty: 100 });

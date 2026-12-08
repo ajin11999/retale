@@ -9,6 +9,7 @@ import '../../models/models.dart';
 import '../../widgets/common.dart';
 import '../../widgets/scan_sheet.dart';
 import '../count_screen.dart';
+import 'receiving_destination.dart';
 
 /// Count incoming goods against one purchase order. Every change saves
 /// straight into the open draft receiving check — the app never commits;
@@ -24,6 +25,9 @@ class ReceivingScreen extends StatefulWidget {
 }
 
 class _ReceivingScreenState extends State<ReceivingScreen> {
+  late ReceivingCheck _check = widget.check;
+  Map<String, String> _locationNames = const {};
+  bool _savingDestination = false;
   List<ReceivingLine>? _lines;
   Map<String, VariantInfo> _labels = const {};
   Object? _loadError;
@@ -72,6 +76,42 @@ class _ReceivingScreenState extends State<ReceivingScreen> {
     return v?.displayName ?? line.description ?? '(unnamed line)';
   }
 
+  String _destinationLabel(ReceivingLine line) {
+    final preferred = _check.usePreferredLocations
+        ? _locationNames[_variantOf(line)?.preferredLocationId]
+        : null;
+    return preferred ??
+        _locationNames[_check.targetLocationId] ??
+        'Needs a preferred or fallback location';
+  }
+
+  Future<void> _changeDestination() async {
+    if (_savingDestination) return;
+    setState(() => _savingDestination = true);
+    try {
+      final destination = await chooseReceivingDestination(context);
+      if (destination == null || !mounted) return;
+      final data = await GraphQLService.instance.mutate(
+        Ops.updateReceivingDestination,
+        variables: {
+          'id': _check.id,
+          'targetLocationId': destination.locationId,
+          'usePreferredLocations': destination.usePreferredLocations,
+        },
+      );
+      if (!mounted) return;
+      setState(() => _check = ReceivingCheck.fromJson(
+        data['updateDelivery'] as Map<String, dynamic>,
+      ));
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(describeError(e))));
+      }
+    } finally {
+      if (mounted) setState(() => _savingDestination = false);
+    }
+  }
+
   Future<void> _load() async {
     setState(() {
       _lines = null;
@@ -82,6 +122,7 @@ class _ReceivingScreenState extends State<ReceivingScreen> {
         GraphQLService.instance.query(Ops.receivingCheckLines,
             variables: {'purchaseId': widget.purchase.id}),
         GraphQLService.instance.query(Ops.productLabels),
+        GraphQLService.instance.query(Ops.locations),
       ]);
       if (!mounted) return;
       final lines = (results[0]['receivingCheckLines'] as List<dynamic>)
@@ -89,6 +130,14 @@ class _ReceivingScreenState extends State<ReceivingScreen> {
           .toList();
       setState(() {
         _lines = lines;
+        final locations = {
+          for (final raw in results[2]['locations'] as List<dynamic>)
+            raw['id'] as String: LocationNode.fromJson(raw as Map<String, dynamic>),
+        };
+        _locationNames = {
+          for (final location in locations.values)
+            location.id: _locationPath(location, locations),
+        };
         _labels = buildVariantLabelMap(results[1]['products'] as List<dynamic>);
         for (final line in lines) {
           _syncController(line);
@@ -97,6 +146,17 @@ class _ReceivingScreenState extends State<ReceivingScreen> {
     } catch (e) {
       if (mounted) setState(() => _loadError = e);
     }
+  }
+
+  String _locationPath(LocationNode location, Map<String, LocationNode> locations) {
+    final path = [location.name];
+    final visited = {location.id};
+    var parent = locations[location.parentId];
+    while (parent != null && visited.add(parent.id)) {
+      path.add(parent.name);
+      parent = locations[parent.parentId];
+    }
+    return path.reversed.join(' › ');
   }
 
   /// Refetch only the lines — used to resync after a rejected save.
@@ -261,6 +321,13 @@ class _ReceivingScreenState extends State<ReceivingScreen> {
       child: Scaffold(
         appBar: AppBar(
           title: Text(widget.purchase.vendorName),
+          actions: [
+            IconButton(
+              tooltip: 'Change receiving destination',
+              onPressed: _savingDestination ? null : _changeDestination,
+              icon: const Icon(Icons.alt_route),
+            ),
+          ],
           bottom: PreferredSize(
             preferredSize: const Size.fromHeight(108),
             child: Column(
@@ -378,7 +445,7 @@ class _ReceivingScreenState extends State<ReceivingScreen> {
           subtitle: Text(done
               ? 'Already received (ordered ${_fmt(line.qtyOrdered)})'
               : '${_fmt(line.qtyInCheck)} of ${_fmt(line.remaining)} '
-                  'to receive · ordered ${_fmt(line.qtyOrdered)}'),
+                  'to receive · ordered ${_fmt(line.qtyOrdered)}\n${_destinationLabel(line)}'),
           trailing: done
               ? const Icon(Icons.done_all)
               : Row(
@@ -442,7 +509,7 @@ class _ReceivingScreenState extends State<ReceivingScreen> {
               Text(done
                   ? 'Already received (ordered ${_fmt(line.qtyOrdered)})'
                   : '${_fmt(line.qtyInCheck)} of ${_fmt(line.remaining)} '
-                      'counted'),
+                      'counted\n${_destinationLabel(line)}'),
               const SizedBox(height: 6),
               LinearProgressIndicator(
                 value: line.remaining <= 0

@@ -9,6 +9,7 @@
 import { relations } from "drizzle-orm";
 import {
   bigint,
+  boolean,
   date,
   foreignKey,
   index,
@@ -52,6 +53,7 @@ export const purchaseDeliveries = mysqlTable("purchase_deliveries", {
   targetLocationId: ulidRef().references(() => locations.id, {
     onDelete: "restrict",
   }),
+  usePreferredLocations: boolean().notNull().default(false),
   // Set when the delivery is a receiving check tied to a single purchase: it
   // is the resumable draft the purchase detail page reopens. Null marks a
   // hand-built delivery (e.g. a multi-purchase landed-cost receipt). SET NULL

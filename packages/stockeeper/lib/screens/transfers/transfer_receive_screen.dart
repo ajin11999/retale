@@ -32,6 +32,7 @@ class _TransferReceiveScreenState extends State<TransferReceiveScreen> {
   Map<String, String> _codeToVariantId = const {};
   Object? _loadError;
   bool _saving = false;
+  late bool _usePreferredLocations = widget.transfer.usePreferredLocations;
 
   final _scanField = TextEditingController();
   final _qtyControllers = <String, TextEditingController>{};
@@ -44,7 +45,7 @@ class _TransferReceiveScreenState extends State<TransferReceiveScreen> {
   void initState() {
     super.initState();
     for (final item in widget.transfer.items) {
-      _counts[item.variantId] = 0;
+      _counts[item.id] = 0;
     }
     _load();
   }
@@ -97,33 +98,33 @@ class _TransferReceiveScreenState extends State<TransferReceiveScreen> {
               'for ${_labels[item.variantId]?.displayName ?? item.variantId}')));
     }
     setState(() {
-      _counts[item.variantId] = qty.clamp(0, item.qty);
+      _counts[item.id] = qty.clamp(0, item.qty);
       _syncController(item);
     });
   }
 
   void _syncController(TransferItem item) {
-    final c = _qtyControllers[item.variantId];
+    final c = _qtyControllers[item.id];
     if (c == null) return;
-    final counted = _counts[item.variantId] ?? 0;
+    final counted = _counts[item.id] ?? 0;
     final text = counted == 0 ? '' : _fmt(counted);
     if (c.text != text) c.text = text;
   }
 
   TextEditingController _controllerFor(TransferItem item) =>
-      _qtyControllers.putIfAbsent(item.variantId, () {
-        final counted = _counts[item.variantId] ?? 0;
+      _qtyControllers.putIfAbsent(item.id, () {
+        final counted = _counts[item.id] ?? 0;
         final c = TextEditingController(text: counted == 0 ? '' : _fmt(counted));
         c.addListener(() {
           final text = c.text.trim();
           if (text.isEmpty) {
-            if ((_counts[item.variantId] ?? 0) != 0) {
-              setState(() => _counts[item.variantId] = 0);
+            if ((_counts[item.id] ?? 0) != 0) {
+              setState(() => _counts[item.id] = 0);
             }
             return;
           }
           final qty = num.tryParse(text);
-          if (qty != null && _counts[item.variantId] != qty) {
+          if (qty != null && _counts[item.id] != qty) {
             _setCount(item, qty);
           }
         });
@@ -144,15 +145,15 @@ class _TransferReceiveScreenState extends State<TransferReceiveScreen> {
       return;
     }
     
-    final item = items.first;
-    if ((_counts[item.variantId] ?? 0) >= item.qty) {
+    final item = items.where((line) => (_counts[line.id] ?? 0) < line.qty).firstOrNull;
+    if (item == null) {
       ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Already counted all required ${item.qty} for this item')));
+          const SnackBar(content: Text('Already counted all required units for this item')));
       return;
     }
-    
-    _setCount(item, (_counts[item.variantId] ?? 0) + 1);
-    setState(() => _lastScanHitId = item.variantId);
+
+    _setCount(item, (_counts[item.id] ?? 0) + 1);
+    setState(() => _lastScanHitId = item.id);
   }
 
   Future<void> _openCamera() async {
@@ -165,7 +166,10 @@ class _TransferReceiveScreenState extends State<TransferReceiveScreen> {
     setState(() => _saving = true);
     try {
       await GraphQLService.instance.mutate(Ops.receiveStockTransfer,
-          variables: {'id': widget.transfer.id});
+          variables: {
+            'id': widget.transfer.id,
+            'usePreferredLocations': _usePreferredLocations,
+          });
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Transfer received successfully!')));
@@ -182,7 +186,7 @@ class _TransferReceiveScreenState extends State<TransferReceiveScreen> {
 
   bool get _isComplete {
     for (final item in widget.transfer.items) {
-      if ((_counts[item.variantId] ?? 0) < item.qty) return false;
+      if ((_counts[item.id] ?? 0) < item.qty) return false;
     }
     return true;
   }
@@ -247,15 +251,40 @@ class _TransferReceiveScreenState extends State<TransferReceiveScreen> {
         bottomNavigationBar: SafeArea(
           child: Padding(
             padding: const EdgeInsets.all(12),
-            child: FilledButton(
-              onPressed: (_isComplete && !_saving) ? _receive : null,
-              style: FilledButton.styleFrom(
-                padding: const EdgeInsets.symmetric(vertical: 16),
-                textStyle: const TextStyle(fontSize: 18),
-              ),
-              child: _saving 
-                ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
-                : const Text('Receive Transfer'),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                CheckboxListTile(
+                  title: const Text('Use preferred locations'),
+                  subtitle: Text(_usePreferredLocations
+                      ? 'Fallback: ${widget.targetLocation}'
+                      : widget.targetLocation),
+                  value: _usePreferredLocations,
+                  onChanged: _saving
+                      ? null
+                      : (value) => setState(
+                            () => _usePreferredLocations = value ?? false,
+                          ),
+                ),
+                FilledButton(
+                  onPressed: (_isComplete && !_saving) ? _receive : null,
+                  style: FilledButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(vertical: 16),
+                    textStyle: const TextStyle(fontSize: 18),
+                  ),
+                  child: _saving
+                      ? const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Text('Receive Transfer'),
+                ),
+              ],
             ),
           ),
         ),
@@ -284,8 +313,8 @@ class _TransferReceiveScreenState extends State<TransferReceiveScreen> {
       separatorBuilder: (_, __) => const Divider(height: 1),
       itemBuilder: (context, i) {
         final item = widget.transfer.items[i];
-        final key = _checklistKeys.putIfAbsent(item.variantId, () => GlobalKey());
-        final counted = _counts[item.variantId] ?? 0;
+        final key = _checklistKeys.putIfAbsent(item.id, () => GlobalKey());
+        final counted = _counts[item.id] ?? 0;
         final done = counted >= item.qty;
         final partial = !done && counted > 0;
         final vInfo = _labels[item.variantId];
@@ -297,7 +326,7 @@ class _TransferReceiveScreenState extends State<TransferReceiveScreen> {
           horizontalTitleGap: 8,
           minTileHeight: 72,
           enabled: !done,
-          selected: _lastScanHitId == item.variantId,
+          selected: _lastScanHitId == item.id,
           selectedTileColor:
               Theme.of(context).colorScheme.primaryContainer.withAlpha(120),
           leading: Checkbox(
@@ -354,8 +383,8 @@ class _TransferReceiveScreenState extends State<TransferReceiveScreen> {
       separatorBuilder: (_, __) => const Divider(height: 1),
       itemBuilder: (context, i) {
         final item = widget.transfer.items[i];
-        final key = _byProductKeys.putIfAbsent(item.variantId, () => GlobalKey());
-        final counted = _counts[item.variantId] ?? 0;
+        final key = _byProductKeys.putIfAbsent(item.id, () => GlobalKey());
+        final counted = _counts[item.id] ?? 0;
         final done = counted >= item.qty;
         final vInfo = _labels[item.variantId];
         
@@ -365,7 +394,7 @@ class _TransferReceiveScreenState extends State<TransferReceiveScreen> {
           horizontalTitleGap: 8,
           minTileHeight: 72,
           enabled: !done,
-          selected: _lastScanHitId == item.variantId,
+          selected: _lastScanHitId == item.id,
           selectedTileColor:
               Theme.of(context).colorScheme.primaryContainer.withAlpha(120),
           title: ProductTitleText.fromVariantInfo(vInfo,
@@ -401,7 +430,7 @@ class _TransferReceiveScreenState extends State<TransferReceiveScreen> {
           titleWidget: ProductTitleText.fromVariantInfo(vInfo,
               fallbackDescription: item.variantId, fontSize: 18, skuFontSize: 14),
           expected: item.qty,
-          initial: _counts[item.variantId] ?? 0,
+          initial: _counts[item.id] ?? 0,
           allowOverage: false,
           qtyDecimals: 0,
           onSet: (qty) async => _setCount(item, qty),

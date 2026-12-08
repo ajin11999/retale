@@ -1,6 +1,6 @@
 <script lang="ts">
   import NumericInput from "$lib/components/ui/numeric-input.svelte";
-  import { CachePolicy, graphql } from "$houdini";
+  import { CachePolicy, ConsoleVariantLocationsStore, graphql } from "$houdini";
   import { page } from "$app/state";
   import { marked } from "marked";
   import { Pencil, SlidersHorizontal, Trash2 } from "@lucide/svelte";
@@ -50,6 +50,7 @@
           totalQty
           sortOrder
           interchangeGroupId
+          preferredLocationId
           stock {
             locationId
             qty
@@ -89,14 +90,20 @@
         id
         name
       }
-      locations {
-        id
-        name
-        parentId
-      }
       products(includeArchived: true) {
         id
         name
+      }
+    }
+  `);
+
+  graphql(`
+    query ConsoleVariantLocations {
+      locations(includeArchived: true) {
+        id
+        name
+        parentId
+        archivedAt
       }
     }
   `);
@@ -121,6 +128,9 @@
 
   let { data }: { data: PageData } = $props();
   const ProductDetail = $derived(data.ProductDetail);
+  const viewer = $derived(page.data.user as Viewer | undefined);
+  const has = (key: string) => !!viewer && viewer.permissions.includes(key);
+  const canViewLocations = $derived(has("location.edit"));
 
   // A category created in another tab — e.g. the Categories screen — won't
   // appear in the category picker here, since Houdini serves the cached query.
@@ -130,6 +140,7 @@
     const id = page.params.id;
     if (id) {
       ProductDetail.fetch({ variables: { id }, policy: CachePolicy.NetworkOnly });
+      if (canViewLocations) void variantLocations.fetch({ policy: CachePolicy.NetworkOnly });
     }
   });
 
@@ -200,6 +211,7 @@
       $costMinor: Float
       $sortOrder: Int
       $interchangeGroupId: ID
+      $preferredLocationId: ID
     ) {
       updateVariant(
         id: $id
@@ -212,6 +224,7 @@
         costMinor: $costMinor
         sortOrder: $sortOrder
         interchangeGroupId: $interchangeGroupId
+        preferredLocationId: $preferredLocationId
       ) {
         id
         sku
@@ -224,6 +237,7 @@
         totalQty
         sortOrder
         interchangeGroupId
+        preferredLocationId
       }
     }
   `);
@@ -330,10 +344,18 @@
     { value: "", label: t("products.none") },
     ...interchangeGroups.map((g) => ({ value: g.id, label: g.name })),
   ]);
-  const locations = $derived($ProductDetail.data?.locations ?? []);
+  const variantLocations = new ConsoleVariantLocationsStore();
+  $effect(() => {
+    if (canViewLocations) void variantLocations.fetch({ policy: CachePolicy.NetworkOnly });
+  });
+  const locations = $derived($variantLocations.data?.locations ?? []);
   // Breadcrumb path per location ("Shelf 2 › Level 1") so same-named children
   // under different parents are distinguishable.
   const locationPaths = $derived(treePathMap(locations));
+  const preferredLocationOptions = $derived([
+    { value: "", label: t("locations.unassigned") },
+    ...locations.map(l => ({ value: l.id, label: locationPaths.get(l.id) ?? l.name, archived: !!l.archivedAt })),
+  ]);
   const locationName = (id: string | null) =>
     id ? (locationPaths.get(id) ?? t("products.unknown")) : t("products.unlocated");
 
@@ -341,8 +363,6 @@
   // The API gates product writes, with extra keys for tax / price / cost.
   // We mirror that here: disable fields the viewer can't change, and omit
   // those fields from mutations so a partial edit isn't rejected wholesale.
-  const viewer = $derived(page.data.user as Viewer | undefined);
-  const has = (key: string) => !!viewer && viewer.permissions.includes(key);
   const canEdit = $derived(has("product.edit"));
   const canEditTax = $derived(has("product.edit_tax"));
   const canEditPrice = $derived(has("product.edit_price"));
@@ -477,6 +497,8 @@
     costMinor: number | null;
     sortOrder: number;
     interchangeGroupId: string;
+    preferredLocationId: string;
+    initialPreferredLocationId: string;
   }
 
   let variantDraft = $state<VariantDraft | null>(null);
@@ -493,6 +515,8 @@
       costMinor: v.costMinor,
       sortOrder: v.sortOrder,
       interchangeGroupId: v.interchangeGroupId ?? "",
+      preferredLocationId: v.preferredLocationId ?? "",
+      initialPreferredLocationId: v.preferredLocationId ?? "",
     };
   }
 
@@ -508,6 +532,8 @@
       costMinor: 0,
       sortOrder: (product?.variants.length ?? 0) + 1,
       interchangeGroupId: "",
+      preferredLocationId: "",
+      initialPreferredLocationId: "",
     };
   }
 
@@ -531,6 +557,8 @@
           costMinor: canEditCost ? (d.costMinor ?? 0) : undefined,
           sortOrder: d.sortOrder,
           interchangeGroupId: d.interchangeGroupId || null,
+          preferredLocationId: canViewLocations && d.preferredLocationId !== d.initialPreferredLocationId
+            ? d.preferredLocationId || null : undefined,
         });
       }
       return AddVariant.mutate({
@@ -545,6 +573,7 @@
           costMinor: d.costMinor ?? 0,
           sortOrder: d.sortOrder,
           interchangeGroupId: d.interchangeGroupId || null,
+          preferredLocationId: canViewLocations ? d.preferredLocationId || undefined : undefined,
         },
       });
     });
@@ -1064,13 +1093,15 @@
   function adjustVariantStock(
     v: NonNullable<typeof product>["variants"][number],
   ) {
-    const rootQty = v.stock.find((s) => s.locationId == null)?.qty ?? 0;
+    const preferredId = locations.some(location => location.id === v.preferredLocationId)
+      ? v.preferredLocationId ?? ""
+      : "";
     stockDraft = {
       variantId: v.id,
       variantLabel: v.label ? `${v.sku} · ${v.label}` : v.sku,
-      locationId: "",
+      locationId: preferredId,
       mode: "set",
-      newQty: rootQty,
+      newQty: v.stock.find(stock => stock.locationId === (preferredId || null))?.qty ?? 0,
       qtyDelta: 0,
       reason: "",
     };
@@ -1902,6 +1933,20 @@
                 disabled={!canEdit}
               />
             </label>
+            {#if canViewLocations}
+              <label class="space-y-1">
+                <span class="text-xs font-medium">{t("products.preferredLocation")}</span>
+                <Combobox
+                  options={preferredLocationOptions}
+                  bind:value={variantDraft.preferredLocationId}
+                  placeholder={t("locations.searchLocations")}
+                  disabled={!canEdit || !$variantLocations.data}
+                />
+                {#if $variantLocations.errors?.length}
+                  <span class="text-xs text-destructive">{$variantLocations.errors[0].message}</span>
+                {/if}
+              </label>
+            {/if}
             <label class="space-y-1">
               <span class="text-xs font-medium">{t("products.priceRp")}</span>
               <MoneyInput
@@ -2387,7 +2432,7 @@
               <span class="text-xs font-medium">{t("products.location")}</span>
               <Select bind:value={stockDraft.locationId}>
                 <option value="">{t("products.unlocatedRoot")}</option>
-                {#each locations as l (l.id)}
+                {#each locations.filter(l => !l.archivedAt) as l (l.id)}
                   <option value={l.id}>{l.name}</option>
                 {/each}
               </Select>

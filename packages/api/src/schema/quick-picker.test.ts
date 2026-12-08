@@ -77,7 +77,7 @@ function run(source: string, viewer: AccessTokenClaims, variableValues: Record<s
   return graphql({ schema, source, variableValues, contextValue: { viewer, request: new Request("http://test/graphql") } });
 }
 
-const fields = `revision groups { key enabled items { variantId eligible badgeText variant { id sku label thumbnailUrl } } }`;
+const fields = `revision groups { key enabled sections { key label variantIds } items { variantId eligible badgeText variant { id sku label thumbnailUrl } } }`;
 const configQuery = `query ($posId: ID!) { quickPickerConfig(posId: $posId) { ${fields} } }`;
 const posQuery = `query ($sessionId: ID!) { posQuickPicker(posSessionId: $sessionId) { ${fields} } }`;
 const saveMutation = `mutation ($posId: ID!, $revision: Int!, $groups: [QuickPickGroupInput!]!) {
@@ -106,7 +106,7 @@ test("searches by the exact variant and gates register reads to the cashier's se
   const defaults = await run(posQuery, cashier, { sessionId });
   expect(defaults.errors).toBeUndefined();
   expect(defaults.data?.posQuickPicker).toEqual({
-    revision: 0, groups: starterKeys.map((key) => ({ key, enabled: true, items: [] })),
+    revision: 0, groups: starterKeys.map((key) => ({ key, enabled: true, sections: [], items: [] })),
   });
   const shared = await run(posQuery, { ...manager, roleIds: [managerRole, cashierRole] }, { sessionId });
   expect(shared.errors).toBeUndefined();
@@ -168,19 +168,27 @@ test("creates, orders, and removes custom and starter lists per register", async
   const custom: QuickPickGroupInput = {
     key: "engine-overhaul", labelEn: "Engine overhaul", labelId: "Turun mesin", enabled: true, items: [pick(otherVariantId)],
   };
+  const boltSection = { key: "bolts", label: "Bolts", variantIds: [otherVariantId] };
+  const sections = [
+    { key: "empty", label: "Empty", variantIds: [] },
+    boltSection,
+  ];
   const save = (revision: number, groups: QuickPickGroupInput[]) =>
     run(saveMutation, manager, { posId: otherPosId, revision, groups });
   const read = () => run(posQuery, cashier, { sessionId: otherSessionId });
 
   expect((await save(0, [custom, custom])).errors?.[0]?.extensions.code).toBe("INVALID_QUICK_PICK");
   expect((await save(0, [{ ...custom, key: "Engine overhaul" }])).errors?.[0]?.extensions.code).toBe("INVALID_QUICK_PICK");
+  expect((await save(0, [{ ...custom, sections: [{ ...boltSection, variantIds: [variantId] }] }]))
+    .errors?.[0]?.extensions.code).toBe("INVALID_QUICK_PICK");
 
-  const created = await save(0, [custom, starter]);
+  const created = await save(0, [{ ...custom, sections }, starter]);
   expect(created.errors).toBeUndefined();
+  expect(created.data?.saveQuickPicker).toMatchObject({ groups: [{ sections }, { sections: [] }] });
   expect((await read()).data?.posQuickPicker).toMatchObject({
     revision: 1,
     groups: [
-      { key: custom.key, items: [{ variantId: otherVariantId }] },
+      { key: custom.key, sections: [boltSection], items: [{ variantId: otherVariantId }] },
       { key: starter.key, items: [{ variantId }] },
     ],
   });
@@ -188,12 +196,12 @@ test("creates, orders, and removes custom and starter lists per register", async
   const reordered = await save(1, [starter, custom]);
   expect(reordered.errors).toBeUndefined();
   expect((await read()).data?.posQuickPicker).toMatchObject({
-    revision: 2, groups: [{ key: starter.key }, { key: custom.key }],
+    revision: 2, groups: [{ key: starter.key }, { key: custom.key, sections: [boltSection] }],
   });
 
-  expect((await save(2, [custom])).errors).toBeUndefined();
+  expect((await save(2, [{ ...custom, sections: [] }])).errors).toBeUndefined();
   expect((await read()).data?.posQuickPicker).toMatchObject({
-    revision: 3, groups: [{ key: custom.key, items: [{ variantId: otherVariantId }] }],
+    revision: 3, groups: [{ key: custom.key, sections: [], items: [{ variantId: otherVariantId }] }],
   });
   expect((await save(3, [])).errors).toBeUndefined();
   expect((await read()).data?.posQuickPicker).toEqual({ revision: 4, groups: [] });

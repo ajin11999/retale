@@ -12,6 +12,7 @@ export const typeDefs = /* GraphQL */ `
   type StockTransfer {
     id: ID!
     targetLocationId: ID!
+    usePreferredLocations: Boolean!
     status: TransferStatus!
     notes: String
     dispatchedAt: String
@@ -26,6 +27,7 @@ export const typeDefs = /* GraphQL */ `
     id: ID!
     transferId: ID!
     sourceLocationId: ID!
+    destinationLocationId: ID
     "Null after the variant's product is hard-deleted — use the snapshot."
     variantId: ID
     qty: Float!
@@ -50,6 +52,7 @@ export const typeDefs = /* GraphQL */ `
     "Draft a transfer between two locations. Moves no stock yet."
     createStockTransfer(
       targetLocationId: ID!
+      usePreferredLocations: Boolean
       items: [StockTransferItemInput!]
       notes: String
     ): StockTransfer!
@@ -60,7 +63,7 @@ export const typeDefs = /* GraphQL */ `
     "Remove a line from an existing draft stock transfer."
     removeStockTransferItem(id: ID!, itemId: ID!): StockTransfer!
     "Receive an in-transit transfer — credits stock to the target location."
-    receiveStockTransfer(id: ID!): StockTransfer!
+    receiveStockTransfer(id: ID!, usePreferredLocations: Boolean): StockTransfer!
     "Cancel a transfer; an in-transit one has its stock returned to source."
     cancelStockTransfer(id: ID!, reason: String!): StockTransfer!
   }
@@ -123,6 +126,7 @@ export const resolvers = {
       _: unknown,
       args: {
         targetLocationId: string;
+        usePreferredLocations?: boolean | null;
         items?: { variantId: string; qty: number; sourceLocationId: string }[];
         notes?: string | null;
       },
@@ -132,6 +136,7 @@ export const resolvers = {
       try {
         return await transfers.createTransfer({
           targetLocationId: args.targetLocationId,
+          usePreferredLocations: args.usePreferredLocations ?? false,
           items: args.items,
           notes: args.notes ?? null,
           createdByUserId: viewer.userId,
@@ -178,12 +183,12 @@ export const resolvers = {
     },
     receiveStockTransfer: async (
       _: unknown,
-      args: { id: string },
+      args: { id: string; usePreferredLocations?: boolean | null },
       ctx: GraphQLContext,
     ) => {
       const viewer = await requirePermission(ctx, "stock.transfer.receive");
       try {
-        return await transfers.receiveTransfer(args.id, viewer.userId);
+        return await transfers.receiveTransfer(args.id, viewer.userId, args.usePreferredLocations);
       } catch (e) {
         asGraphQLError(e);
       }

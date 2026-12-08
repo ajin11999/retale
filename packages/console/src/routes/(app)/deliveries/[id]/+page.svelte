@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PreferredDestinationToggle from "$lib/components/locations/PreferredDestinationToggle.svelte";
   import { graphql, CachePolicy } from "$houdini";
   import { page } from "$app/state";
   import type { Viewer } from "../../+layout.server";
@@ -21,6 +22,7 @@
         date
         biller
         targetLocationId
+        usePreferredLocations
         targetLocation { id name }
         purchaseId
         status
@@ -84,12 +86,14 @@
       $date: String
       $biller: String
       $targetLocationId: ID
+      $usePreferredLocations: Boolean
     ) {
       updateDelivery(
         id: $id
         date: $date
         biller: $biller
         targetLocationId: $targetLocationId
+        usePreferredLocations: $usePreferredLocations
       ) {
         id
         date
@@ -399,12 +403,14 @@
   let hDate = $state("");
   let hBiller = $state("");
   let hTargetLocationId = $state("");
+  let usePreferredLocations = $state(false);
 
   function startHeaderEdit() {
     if (!delivery) return;
     hDate = delivery.date.slice(0, 10);
     hBiller = delivery.biller ?? "";
     hTargetLocationId = delivery.targetLocationId ?? "";
+    usePreferredLocations = delivery.usePreferredLocations;
     editingHeader = true;
   }
 
@@ -430,7 +436,7 @@
         date: hDate,
         biller: hBiller.trim() || null,
         // A transit note has no target location — never send one for it.
-        ...(isTransit ? {} : { targetLocationId: hTargetLocationId }),
+        ...(isTransit ? {} : { targetLocationId: hTargetLocationId || null, usePreferredLocations }),
       });
       if (res.errors?.length) {
         error = res.errors[0].message;
@@ -996,17 +1002,18 @@
               </label>
               {#if !isTransit}
                 <label class="space-y-1">
-                  <span class="text-sm font-medium">{t("deliveries.targetLocation")}</span>
+                  <span class="text-sm font-medium">{t(usePreferredLocations ? "stockDestination.fallback" : "deliveries.targetLocation")}</span>
                   <Combobox
-                    options={locationOptions}
+                    options={usePreferredLocations ? [{ value: "", label: t("stockDestination.noFallback") }, ...locationOptions] : locationOptions}
                     bind:value={hTargetLocationId}
                     placeholder={t("deliveries.searchLocation")}
                   />
                 </label>
+                <PreferredDestinationToggle bind:checked={usePreferredLocations} optionalFallback disabled={busy} />
               {/if}
             </div>
             <div class="mt-3 flex gap-2">
-              <Button size="sm" disabled={busy} onclick={saveHeader}>{t("common.save")}</Button>
+              <Button size="sm" disabled={busy || (!isTransit && !hTargetLocationId && !usePreferredLocations)} onclick={saveHeader}>{t("common.save")}</Button>
               <Button
                 variant="ghost"
                 size="sm"
@@ -1021,7 +1028,7 @@
             </h1>
             <p class="text-sm text-muted-foreground">
               {delivery.biller ?? t("deliveryDetail.noBiller")}{#if !isTransit}
-                &nbsp;→ {(delivery.targetLocationId
+                &nbsp;→ {delivery.usePreferredLocations ? t("stockDestination.preferred") : (delivery.targetLocationId
                   ? locationPaths.get(delivery.targetLocationId)
                   : null) ??
                   delivery.targetLocation?.name ??

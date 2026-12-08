@@ -43,7 +43,14 @@ export const typeDefs = /* GraphQL */ `
     labelEn: String!
     labelId: String!
     enabled: Boolean!
+    sections: [QuickPickSection!]!
     items: [QuickPickItem!]!
+  }
+
+  type QuickPickSection {
+    key: String!
+    label: String!
+    variantIds: [ID!]!
   }
 
   type QuickPickerConfig {
@@ -67,7 +74,15 @@ export const typeDefs = /* GraphQL */ `
     labelEn: String!
     labelId: String!
     enabled: Boolean!
+    "Ordered headings. Omit to keep existing sections, or pass an empty list to clear them."
+    sections: [QuickPickSectionInput!]
     items: [QuickPickItemInput!]!
+  }
+
+  input QuickPickSectionInput {
+    key: String!
+    label: String!
+    variantIds: [ID!]!
   }
 
   extend type Query {

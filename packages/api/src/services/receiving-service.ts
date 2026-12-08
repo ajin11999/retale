@@ -72,13 +72,14 @@ export function getOpenCheck(purchaseId: string): Promise<Delivery | undefined> 
 
 /**
  * Start a receiving check for a purchase, or resume the one already open.
- * The single target location is fixed up front (design rule: one delivery →
- * one location). Only `open` purchases can be received — `complete` has
+ * The destination mode is saved with the draft. Only `open` purchases can be
+ * received — `complete` has
  * nothing left, `cancelled` is void.
  */
 export async function startReceivingCheck(input: {
   purchaseId: string;
-  targetLocationId: string;
+  targetLocationId?: string | null;
+  usePreferredLocations?: boolean;
   userId: string;
 }): Promise<Delivery> {
   const purchase = await db.query.purchases.findFirst({
@@ -98,6 +99,7 @@ export async function startReceivingCheck(input: {
   return deliveries.createDelivery({
     date: today(),
     targetLocationId: input.targetLocationId,
+    usePreferredLocations: input.usePreferredLocations,
     purchaseId: input.purchaseId,
     createdByUserId: input.userId,
   });

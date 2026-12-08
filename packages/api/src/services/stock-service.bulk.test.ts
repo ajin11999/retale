@@ -205,3 +205,24 @@ describe("bulkAdjustStock", () => {
     expect(await onHand(good, locId)).toBe(10);
   });
 });
+
+test("preferred count sheets read and write each displayed bucket and reject changed routing", async () => {
+  const preferred = ulid();
+  await db.insert(locations).values({ id: preferred, name: "Shelf" });
+  const variantId = await seedVariant({ qty: 12, locationId: locId });
+  await db.update(productVariants).set({ preferredLocationId: preferred }).where(eq(productVariants.id, variantId));
+
+  const rows = await getLocationStockLevels(locId, true);
+  expect(rows).toMatchObject([{ variantId, locationId: preferred, onHand: 0 }]);
+  const count = {
+    locationId: locId, usePreferredLocations: true, reason: "Count", createdByUserId: userId,
+    lines: [{ variantId, expectedLocationId: preferred, countedQty: 7 }],
+  };
+  await bulkAdjustStock(count);
+  expect(await onHand(variantId, preferred)).toBe(7);
+  expect(await onHand(variantId, locId)).toBe(12);
+
+  await db.update(locations).set({ archivedAt: new Date() }).where(eq(locations.id, preferred));
+  await expect(bulkAdjustStock(count)).rejects.toThrow("preferred location changed");
+  expect(await onHand(variantId, locId)).toBe(12);
+});

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PreferredDestinationToggle from "$lib/components/locations/PreferredDestinationToggle.svelte";
   import { graphql } from "$houdini";
   import { goto } from "$app/navigation";
   import Button from "$lib/components/ui/button.svelte";
@@ -21,10 +22,12 @@
   const CreateTransfer = graphql(`
     mutation ConsoleCreateBlankTransfer(
       $targetLocationId: ID!
+      $usePreferredLocations: Boolean
       $notes: String
     ) {
       createStockTransfer(
         targetLocationId: $targetLocationId
+        usePreferredLocations: $usePreferredLocations
         notes: $notes
       ) {
         id
@@ -44,6 +47,7 @@
   );
 
   let targetLocationId = $state("");
+  let usePreferredLocations = $state(false);
   let notes = $state("");
   let busy = $state(false);
   let error = $state<string | null>(null);
@@ -58,6 +62,7 @@
     try {
       const res = await CreateTransfer.mutate({
         targetLocationId,
+        usePreferredLocations,
         notes: notes.trim() || null,
       });
       if (res.errors?.length) {
@@ -94,13 +99,15 @@
     </p>
 
     <label class="block space-y-1">
-      <span class="text-sm font-medium">{t("transfers.destinationLocation")}</span>
+      <span class="text-sm font-medium">{t(usePreferredLocations ? "stockDestination.fallback" : "transfers.destinationLocation")}</span>
       <Combobox
         options={locationOptions}
         bind:value={targetLocationId}
         placeholder={t("transfers.searchLocation")}
       />
     </label>
+
+    <PreferredDestinationToggle bind:checked={usePreferredLocations} disabled={busy} />
 
     <label class="block space-y-1">
       <span class="text-sm font-medium">{t("transfers.notesOptional")}</span>
