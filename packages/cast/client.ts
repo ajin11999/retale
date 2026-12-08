@@ -11,9 +11,9 @@ export interface CastClient {
 
 type Tokens = { accessToken: string; refreshToken: string; refreshExpiresAt: string };
 const tokenFields = "accessToken refreshToken refreshExpiresAt";
-const devOrigin = "http://127.0.0.1:13000";
+const defaultOrigin = "https://localhost:8443";
 
-export function apiOrigin(value = devOrigin): string {
+export function apiOrigin(value = defaultOrigin): string {
   const url = new URL(value);
   const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
   if ((url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) ||

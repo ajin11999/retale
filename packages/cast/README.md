@@ -18,12 +18,12 @@ Copy the public `retale-root.crt` from the Retale server to the root of this che
 
 ### Sign in and start Cast
 
-Run the commands for your shell from the repository root. Use your Retale username, password, and authenticator code if prompted. Set the model base URL and model ID to your existing API profile. Both bundled clients use the Responses API with function calling. The model key pays for the client’s model calls. Retale uses its assigned server-side agents for document extraction and RFQ drafting.
+Run the commands for your shell from the repository root. Use your Retale username, password, and authenticator code if prompted. Set the model base URL and model ID to your existing API profile. Both bundled clients use the Responses API with function calling. The model key pays for the client’s model calls. Retale uses its assigned server-side agents for pricelist extraction and assisted RFQ drafting.
 
 **Windows PowerShell**
 
 ```powershell
-$env:RETALE_CAST_API_URL = 'https://192.168.0.251:8443'
+# Cast defaults to https://localhost:8443; set RETALE_CAST_API_URL to override it.
 $env:NODE_EXTRA_CA_CERTS = (Resolve-Path .\retale-root.crt).Path
 $env:RETALE_CAST_MODEL_BASE_URL = Read-Host 'Model API base URL (include its API prefix, usually /v1)'
 $env:RETALE_CAST_MODEL = Read-Host 'Model ID'
@@ -39,7 +39,7 @@ bun --no-env-file launch.ts codex
 **Bash on Linux, macOS, or WSL**
 
 ```bash
-export RETALE_CAST_API_URL=https://192.168.0.251:8443
+# Cast defaults to https://localhost:8443; set RETALE_CAST_API_URL to override it.
 export NODE_EXTRA_CA_CERTS="$PWD/retale-root.crt"
 read -rp 'Model API base URL (include its API prefix, usually /v1): ' RETALE_CAST_MODEL_BASE_URL
 read -rp 'Model ID: ' RETALE_CAST_MODEL
@@ -52,7 +52,7 @@ bun --no-env-file index.ts status
 bun --no-env-file launch.ts codex
 ```
 
-`status` should show the LAN API origin and your Retale username. If it cannot connect while the browser console opens, check that the workstation can reach TCP port `8443`. If it reports a certificate error, check that `NODE_EXTRA_CA_CERTS` points to the certificate exported from that server.
+`status` shows the selected API origin and signed-in username. Verify both before making changes. If it cannot connect while the browser console opens, check that the workstation can reach TCP port `8443`. If it reports a certificate error, check that `NODE_EXTRA_CA_CERTS` points to the certificate exported from that server.
 
 For OpenCode, replace `codex` with `opencode` in the launch command. For a desktop client, add `--configure-only`, open `packages/cast` as a trusted project, and make `RETALE_CAST_MODEL_KEY` and `NODE_EXTRA_CA_CERTS` available to the desktop process. Keep model keys in your workstation environment or secret manager. Cast stores a separate sign-in session for each API origin on each workstation. To revoke the current sign-in, run `bun --no-env-file index.ts logout`.
 
@@ -70,8 +70,9 @@ bun --no-env-file launch.ts codex --dev-model
 ## Work across clients and workstations
 
 - Drafts and reviews saved in Retale can be reopened on another workstation using the same API origin and an account with access. Give the client the RFQ number or the pricelist task ID. For example, “Continue RFQ-1042. The vendor says two clips are available. Review invoice.pdf against that RFQ.” Each client keeps its own conversation history.
-- For original document uploads, place files in `attachments/` here or set `RETALE_CAST_ATTACHMENTS_DIR` to your vendor-document folder before starting the client. Refer to files by name. This lets Retale read the original workbook cells and PDF pages even when a harness sends only an image preview. Pasted invoice text works on its own.
-- Ask for source cells, corrections or an earlier revision in chat. Cast shows the proposed changes and warnings in the conversation. Reply there to approve the exact revision. Cast returns the saved review ID or draft PO ID after approval.
+- For a pricelist import, place the original file in `attachments/` here or configure `RETALE_CAST_ATTACHMENTS_DIR` before starting the client. Refer to the file by name so Retale can read the original workbook cells or PDF pages. Ask for source cells, corrections, or an earlier revision in chat. Approve the exact saved revision shown in the conversation before prices are applied.
+- For an invoice, give Cast the original file or pasted invoice text and the RFQ or PO reference. Cast reviews it in chat and asks you to approve the exact PO changes before saving them. The legacy saved-invoice-review tools remain available for existing integrations.
+- For requisitions, give the saved ID or name; include the vendor when using its part numbers. `find_requisitions`, `get_requisition`, and `find_purchase_variants` are read-only. Cast checks for duplicate names and ambiguous codes before proposing or making changes. If a write's outcome is uncertain, Cast reads back the saved requisition before retrying.
 - For application changes, Cast presents the diff and dev test results in chat for your approval before deployment.
 
 ## Other clients

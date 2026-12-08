@@ -33,7 +33,8 @@ const invoiceLineEdit = object({
   quantity: amount, unitCostMinor: amount, lineTotalMinor: amount, variantId: nullable(id), acknowledgedUnmapped: bool,
 }, ["row"]);
 const search = string(300);
-const paging = { offset: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 1, maximum: 100 } };
+const pageLimit = { type: "integer", minimum: 1, maximum: 100 };
+const paging = { offset: { type: "integer", minimum: 0 }, limit: pageLimit };
 const pathInput = string(4096, "Path in the owner's Cast attachments directory. Relative paths start there.");
 const rfqLine = object({
   sourceKind: { type: "string", enum: ["notes", "reorder", "requisition"] },
@@ -42,15 +43,22 @@ const rfqLine = object({
 
 export const tools = [
   { name: "find_vendors", description: "Find active Retale vendors by name or ID.", inputSchema: object({ search, ...paging }) },
+  { name: "find_requisitions", description: "Find existing purchase requisitions by name or ID, including cancelled records. Exact matches come first; use the total exact-match count before choosing a target.", inputSchema: object({ search, ...paging }, ["search"]) },
+  { name: "get_requisition", description: "Read one purchase requisition by exact ID, including status, ordered sections, and paged lines with requested, ordered, and remaining quantities.", inputSchema: object({ id, ...paging }, ["id"]) },
+  { name: "find_purchase_variants", description: "Read product variant candidates by SKU, label, or product text, or check an exact vendor part number for a known vendor ID. Multiple vendor-code matches need review. No matches are selected or saved.", inputSchema: {
+    ...object({ search, vendorId: id, vendorCode: string(100), limit: pageLimit }),
+    oneOf: [{ required: ["search"] }, { required: ["vendorId", "vendorCode"] }],
+    dependencies: { vendorId: ["vendorCode"], vendorCode: ["vendorId"] },
+  } },
   { name: "list_reorder_suggestions", description: "Read existing open reorder suggestions, optionally for one vendor. Includes the stock snapshot and scan date.", inputSchema: object({ vendorId: id, search, ...paging }) },
   { name: "draft_rfq", description: "Preview a request for quotation from notes or selected source IDs with Retale's configured model. Supply at least one input. Preview does not send or save an RFQ.", inputSchema: object({ notes: string(20000), requisitionItemIds: array(id, 250), reorderSuggestionIds: array(id, 250) }) },
   { name: "save_rfq_draft", description: "Create one unsent, editable RFQ from reviewed lines. Use its returned number to resume from another chat. For reorder/requisition rows include sourceId. If a save outcome is uncertain, look up the draft before retrying.", inputSchema: object({ vendorId: id, memo: string(3000), lines: { ...array(rfqLine, 250), minItems: 1 } }, ["lines"]) },
   { name: "find_rfqs", description: "Find saved RFQs by number or vendor name and read their status.", inputSchema: object({ search, vendorId: id, ...paging }) },
   { name: "get_rfq", description: "Reopen one saved RFQ by exact rfqNumber or id and read its items. Supply exactly one identifier.", inputSchema: object({ id, rfqNumber: id, ...paging }) },
-  { name: "review_invoice", description: "Extract an invoice into an RFQ's saved draft review. Supply vendor chat text, staged PDF/image files, or both. To add sources to an existing review, pass its revision and append=true. This does not create a PO.", inputSchema: object({ rfqId: id, text: string(50000), files: array(pathInput, 10), format: string(100), revision: { ...revision, minimum: 1 }, append: { type: "boolean" } }, ["rfqId"]) },
-  { name: "get_invoice_review", description: "Read a saved invoice review by RFQ ID or purchase ID. Show the reviewed rows, totals, and warnings in chat. Row 1 starts at offset 0.", inputSchema: { ...object({ ...invoiceTarget.properties, ...paging }), oneOf: invoiceTarget.oneOf } },
-  { name: "correct_invoice_review", description: "Save corrections to the specified invoice revision. Supply only the changed header fields or line fields, keyed by 1-based row number. Show the new revision in chat for approval.", inputSchema: { ...object({ ...invoiceTarget.properties, revision: savedRevision, header: invoiceHeader, rows: array(invoiceLineEdit, 500) }, ["revision"]), oneOf: invoiceTarget.oneOf } },
-  { name: "approve_invoice_review", description: "Approve the exact invoice revision the owner explicitly approved in this chat. An RFQ creates a draft PO; a purchase adds the reviewed lines to its draft. For an RFQ, pass the comparison token from the review you showed. Set acknowledgeWarnings only if the owner explicitly accepts the displayed warnings.", inputSchema: { ...object({ ...invoiceTarget.properties, revision: savedRevision, comparisonToken: string(128), acknowledgeWarnings: bool }, ["revision", "acknowledgeWarnings"]), oneOf: invoiceTarget.oneOf } },
+  { name: "review_invoice", description: "Legacy saved-review workflow. For Cast's in-chat invoice workflow, read the source locally instead. This tool uploads sources for Retale extraction and saves a review without creating a PO. To append, supply the current revision and append=true.", inputSchema: object({ rfqId: id, text: string(50000), files: array(pathInput, 10), format: string(100), revision: { ...revision, minimum: 1 }, append: { type: "boolean" } }, ["rfqId"]) },
+  { name: "get_invoice_review", description: "Legacy saved-review workflow. Read an existing saved invoice review by RFQ ID or purchase ID. Row 1 starts at offset 0.", inputSchema: { ...object({ ...invoiceTarget.properties, ...paging }), oneOf: invoiceTarget.oneOf } },
+  { name: "correct_invoice_review", description: "Legacy saved-review workflow. Save corrections to an existing review revision. Supply changed fields only, with 1-based row numbers. Show the new revision before requesting approval.", inputSchema: { ...object({ ...invoiceTarget.properties, revision: savedRevision, header: invoiceHeader, rows: array(invoiceLineEdit, 500) }, ["revision"]), oneOf: invoiceTarget.oneOf } },
+  { name: "approve_invoice_review", description: "Legacy saved-review workflow. Writes a draft PO or adds lines to it. Requires the owner's explicit approval in this chat of the exact saved revision. For an RFQ, pass the comparison token from the review shown. Set acknowledgeWarnings only if the owner explicitly accepts the displayed warnings.", inputSchema: { ...object({ ...invoiceTarget.properties, revision: savedRevision, comparisonToken: string(128), acknowledgeWarnings: bool }, ["revision", "acknowledgeWarnings"]), oneOf: invoiceTarget.oneOf } },
   { name: "start_pricelist_review", description: "Upload original staged XLS/XLSX, CSV/TXT, PDF, or image bytes to Retale for a versioned review. Include an optional opening instruction. Returns a persistent task ID.", inputSchema: object({ vendorId: id, file: pathInput, instruction: string(2000) }, ["vendorId", "file"]) },
   { name: "find_pricelist_reviews", description: "Find saved pricelist tasks by filename, vendor, or task ID.", inputSchema: object({ search, vendorId: id, ...paging }) },
   { name: "get_pricelist_review", description: "Read a saved pricelist review. Omit revision for latest or pass a saved revision number. Search rows by product, code or source cell.", inputSchema: object({ id, revision: { ...revision, minimum: 1 }, search, ...paging }, ["id"]) },
@@ -110,6 +118,8 @@ function matches(term: unknown, ...values: unknown[]) {
 }
 
 const rfqHeader = "id rfqNumber snapshotVendorName vendorId status date";
+const requisitionHeader = "id name status createdAt updatedAt";
+const variantFields = "id sku barcode label unit qtyDecimals product { id name categoryId archivedAt }";
 const taskHeader = "id fileName vendorId vendorName status revision running modelUsed";
 const taskRow = "key vendorCode name unitText priceMinor moq note selected excluded matchedItemId matchedName oldPriceMinor issues source { sheet row priceCell }";
 const taskFields = taskHeader + " errorMessage question approvalCount warnings events { kind message revision } rows { " + taskRow + " }";
@@ -120,6 +130,71 @@ const invoiceFields = `id rfqId purchaseId vendorId format revision applied uplo
 type TaskRow = Row & { source?: { sheet: string; priceCell: string; row: number } | null };
 type Task = Row & { id: string; rows: TaskRow[]; events: Row[]; revision: number };
 type Invoice = Row & { revision: number; applied: boolean; draft: Row & { lines: Array<Row & { candidates?: string[] }> }; warnings: Row[] };
+type RequisitionHeader = { id: string; name: string; status: string; createdAt: string; updatedAt: string };
+
+function normalizedName(name: string) {
+  return name.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function withRequisitionDates<T extends RequisitionHeader>(row: T) {
+  // GraphQL's default String serialization returns Date objects as epoch milliseconds.
+  const iso = (value: string) => /^-?\d+$/.test(value) ? new Date(Number(value)).toISOString() : value;
+  return { ...row, createdAt: iso(row.createdAt), updatedAt: iso(row.updatedAt) };
+}
+
+async function findRequisitions(client: CastClient, args: Args) {
+  const term = normalizedName(String(args.search));
+  if (!term) throw new Error("Supply a requisition name or ID.");
+  const { requisitions } = await client.graphql<{ requisitions: RequisitionHeader[] }>(
+    `query CastRequisitions { requisitions(includeCancelled:true) { ${requisitionHeader} } }`);
+  const rank = { id: 0, name: 1, partial: 2 };
+  const candidates = requisitions.flatMap(row => {
+    const idMatches = row.id.toLowerCase() === term;
+    const name = normalizedName(row.name);
+    if (!idMatches && !name.includes(term)) return [];
+    const match: keyof typeof rank = idMatches ? "id" : name === term ? "name" : "partial";
+    return [{ ...withRequisitionDates(row), match }];
+  });
+  candidates.sort((a, b) => rank[a.match] - rank[b.match]);
+  return { exactMatchCount: candidates.filter(row => row.match !== "partial").length, ...page(candidates, args) };
+}
+
+async function getRequisition(client: CastClient, args: Args) {
+  type Item = Row & { qtyRequested: number; qtyOrdered: number };
+  const id = String(args.id).trim();
+  if (!id) throw new Error("Supply a requisition ID.");
+  const { requisition } = await client.graphql<{ requisition: (RequisitionHeader & { sections: Row[]; items: Item[] }) | null }>(
+    `query CastRequisition($id:ID!) { requisition(id:$id) {
+      ${requisitionHeader}
+      sections { id name sortOrder }
+      items { id sectionId variantId description qtyRequested qtyOrdered estimatedUnitCostMinor sortOrder }
+    } }`, { id });
+  if (!requisition) return null;
+  const { items, ...header } = requisition;
+  return { ...withRequisitionDates(header), items: page(items.map(item => ({ ...item, remainingQty: item.qtyRequested - item.qtyOrdered })), args) };
+}
+
+async function findPurchaseVariants(client: CastClient, args: Args) {
+  const limit = Number(args.limit ?? 25);
+  if (args.vendorId) {
+    const vendorId = String(args.vendorId).trim();
+    if (!vendorId) throw new Error("Supply a vendor ID.");
+    const code = String(args.vendorCode).trim().toLowerCase();
+    if (!code) throw new Error("Supply a vendor part number.");
+    const { codesForVendor } = await client.graphql<{ codesForVendor: Array<Row & { code: string }> }>(
+      `query CastVendorCodes($vendorId:ID!) { codesForVendor(vendorId:$vendorId) {
+        id vendorId variantId code variant { ${variantFields} }
+      } }`, { vendorId });
+    const matches = codesForVendor.filter(row => row.code.trim().toLowerCase() === code);
+    return { matchedBy: "vendorCode", total: matches.length, hasMore: matches.length > limit, items: matches.slice(0, limit) };
+  }
+  const search = String(args.search).trim();
+  if (!search) throw new Error("Supply a SKU, variant label, or product name.");
+  const { searchVariants } = await client.graphql<{ searchVariants: Row[] }>(
+    `query CastSearchVariants($search:String!,$limit:Int!) { searchVariants(search:$search,limit:$limit) { ${variantFields} } }`,
+    { search, limit: limit + 1 });
+  return { matchedBy: "productSearch", hasMore: searchVariants.length > limit, items: searchVariants.slice(0, limit) };
+}
 
 function rowsPage(rows: TaskRow[], args: Args) {
   return page(rows.filter((r) => matches(args.search, r.name, r.vendorCode, r.source?.sheet, r.source?.priceCell,
@@ -229,6 +304,12 @@ export async function callTool(name: string, args: Args, client: CastClient): Pr
       const vendors = await findVendors(client);
       return page(vendors.filter(row => matches(args.search, row.id, row.name)), args);
     }
+    case "find_requisitions":
+      return findRequisitions(client, args);
+    case "get_requisition":
+      return getRequisition(client, args);
+    case "find_purchase_variants":
+      return findPurchaseVariants(client, args);
     case "list_reorder_suggestions": {
       const { reorderSuggestions } = await client.graphql<{ reorderSuggestions: Row[] }>(`query CastReorders {reorderSuggestions(status:open){
         id vendorId vendorName sku variantLabel productName currentStock reorderPoint suggestedQty generatedAt }}`);

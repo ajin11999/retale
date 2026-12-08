@@ -40,7 +40,7 @@ afterAll(async () => {
 });
 
 function mockClient(
-  query: (name: string, variables: Record<string, unknown>) => unknown,
+  query: (name: string, variables: Record<string, unknown>, operation: string) => unknown,
   upload: (path: string, form: FormData) => unknown = () => { throw new Error("Unexpected upload"); },
 ): CastClient {
   return {
@@ -51,7 +51,7 @@ function mockClient(
       const operation = document.definitions[0];
       const { errors } = getVariableValues(schema, operation.variableDefinitions, variables);
       expect(errors?.map((e: Error) => e.message) ?? []).toEqual([]);
-      return query(operation.name.value, variables) as T;
+      return query(operation.name.value, variables, operation.operation) as T;
     },
     async upload<T>(path: string, data: FormData) { return await upload(path, data) as T; },
   };
@@ -177,4 +177,112 @@ test("import-only users can look up eligible vendors through the import permissi
     return { catalogTaskVendors: [{ id: "vendor-a", name: "Synthetic" }] };
   });
   expect(await callTool("find_vendors", {}, client)).toMatchObject({ total: 1 });
+});
+
+test("requisition lookup surfaces all exact matches across pages, including cancelled records", async () => {
+  const header = { createdAt: "2026-11-23T00:00:00.000Z", updatedAt: "2026-11-24T00:00:00.000Z" };
+  const rawDates = { createdAt: String(Date.parse(header.createdAt)), updatedAt: header.updatedAt };
+  const client = mockClient((name, _, operation) => {
+    expect(name).toBe("CastRequisitions");
+    expect(operation).toBe("query");
+    return { requisitions: [
+      { ...rawDates, id: "req-partial", name: "Workshop Parts - July", status: "open" },
+      { ...rawDates, id: "req-other", name: "Stock", status: "open" },
+      { ...rawDates, id: "req-new", name: "Workshop Parts", status: "open" },
+      { ...rawDates, id: "req-old", name: "Workshop parts", status: "cancelled" },
+    ] };
+  });
+  const search = "  WORKshop    parts ";
+  expect(await invoke("find_requisitions", { search, limit: 1 }, client)).toEqual({
+    exactMatchCount: 2, total: 3, offset: 0, nextOffset: 1,
+    items: [{ ...header, id: "req-new", name: "Workshop Parts", status: "open", match: "name" }],
+  });
+  expect(await invoke("find_requisitions", { search, offset: 1 }, client)).toMatchObject({
+    exactMatchCount: 2, nextOffset: null,
+    items: [{ id: "req-old", status: "cancelled", match: "name" }, { id: "req-partial", match: "partial" }],
+  });
+  expect(await invoke("find_requisitions", { search: "REQ-OLD" }, client)).toMatchObject({
+    exactMatchCount: 1, items: [{ id: "req-old", match: "id" }],
+  });
+  expect(await invoke("find_requisitions", { search: "absent" }, client)).toMatchObject({ exactMatchCount: 0, items: [] });
+  await expect(invoke("find_requisitions", { search: "   " }, client)).rejects.toThrow("Supply a requisition");
+});
+
+test("requisition detail retains section and line order and distinguishes outstanding from over-ordered", async () => {
+  const sections = [{ id: "did", name: "DID", sortOrder: 4 }, { id: "ngk", name: "NGK", sortOrder: 9 }];
+  const items = [
+    { id: "chain", variantId: "chain-v", sectionId: "did", sortOrder: 3, qtyRequested: 4, qtyOrdered: 2 },
+    { id: "cap", variantId: "cap-v", sectionId: "ngk", sortOrder: 5, qtyRequested: 4, qtyOrdered: 5 },
+  ];
+  const client = mockClient((name, variables, operation) => {
+    expect(name).toBe("CastRequisition");
+    expect(operation).toBe("query");
+    return { requisition: variables.id === "req"
+      ? { id: "req", status: "partially_ordered", createdAt: "0", updatedAt: "0", sections, items }
+      : null };
+  });
+  expect(await invoke("get_requisition", { id: "req", limit: 1 }, client)).toMatchObject({
+    status: "partially_ordered", createdAt: "1970-01-01T00:00:00.000Z", sections,
+    items: { nextOffset: 1, items: [{ ...items[0], remainingQty: 2 }] },
+  });
+  expect(await invoke("get_requisition", { id: "req", offset: 1 }, client)).toMatchObject({
+    items: { nextOffset: null, items: [{ ...items[1], remainingQty: -1 }] },
+  });
+  expect(await invoke("get_requisition", { id: "missing" }, client)).toBeNull();
+});
+
+test("purchase variant lookup distinguishes catalog text from exact vendor-code evidence", async () => {
+  const variant = { id: "cap-a", sku: "SKU-A", label: "Black cap", product: { name: "NGK plug cap", archivedAt: null } };
+  const alternate = { ...variant, id: "cap-b", sku: "SKU-B", product: { ...variant.product, archivedAt: "2026-01-01" } };
+  const mappings = [
+    { id: "m1", vendorId: "vendor-a", variantId: variant.id, code: "NGK-02", variant },
+    { id: "m2", vendorId: "vendor-a", variantId: alternate.id, code: "NGK-02", variant: alternate },
+    { id: "m3", vendorId: "vendor-a", variantId: "cap-c", code: "NGK-020" },
+  ];
+  const client = mockClient((name, variables, operation) => {
+    expect(operation).toBe("query");
+    if (name === "CastSearchVariants") {
+      expect(variables).toEqual({ search: "NGK cap", limit: 2 });
+      return { searchVariants: [variant, alternate] };
+    }
+    expect(name).toBe("CastVendorCodes");
+    expect(variables).toEqual({ vendorId: "vendor-a" });
+    return { codesForVendor: mappings };
+  });
+  expect(await invoke("find_purchase_variants", { search: " NGK cap ", limit: 1 }, client)).toEqual({
+    matchedBy: "productSearch", hasMore: true, items: [variant],
+  });
+  const vendorCode = { vendorId: "vendor-a", vendorCode: " ngk-02 " };
+  expect(await invoke("find_purchase_variants", vendorCode, client)).toEqual({
+    matchedBy: "vendorCode", total: 2, hasMore: false, items: mappings.slice(0, 2),
+  });
+  expect(await invoke("find_purchase_variants", { ...vendorCode, limit: 1 }, client)).toMatchObject({
+    total: 2, hasMore: true, items: [mappings[0]],
+  });
+  expect(await invoke("find_purchase_variants", { ...vendorCode, vendorCode: "NGK-0" }, client)).toMatchObject({
+    total: 0, items: [],
+  });
+  await expect(invoke("find_purchase_variants", { search: "NGK", vendorId: "vendor-a" }, client)).rejects.toThrow("Invalid input");
+  await expect(invoke("find_purchase_variants", { ...vendorCode, search: "NGK" }, client)).rejects.toThrow("Invalid input");
+});
+
+test("lookup permission errors are reported instead of falling back to weaker matching", async () => {
+  const client = mockClient((name, _, operation) => {
+    expect(operation).toBe("query");
+    switch (name) {
+      case "CastRequisitions":
+      case "CastRequisition":
+        throw new Error("Missing permission: purchase.edit");
+      case "CastVendorCodes":
+        throw new Error("Missing permission: vendor.variant_code.manage");
+      case "CastSearchVariants":
+        throw new Error("Missing permission: product.edit");
+      default:
+        throw new Error(`Unexpected query: ${name}`);
+    }
+  });
+  await expect(invoke("find_requisitions", { search: "Workshop" }, client)).rejects.toThrow("purchase.edit");
+  await expect(invoke("get_requisition", { id: "req" }, client)).rejects.toThrow("purchase.edit");
+  await expect(invoke("find_purchase_variants", { vendorId: "vendor-a", vendorCode: "NGK-02" }, client)).rejects.toThrow("vendor.variant_code.manage");
+  await expect(invoke("find_purchase_variants", { search: "NGK" }, client)).rejects.toThrow("product.edit");
 });
