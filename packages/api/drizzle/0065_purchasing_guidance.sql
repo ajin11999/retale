@@ -1,4 +1,4 @@
-CREATE TABLE `purchasing_guidance` (
+CREATE TABLE IF NOT EXISTS `purchasing_guidance` (
 	`id` varchar(26) NOT NULL,
 	`scope` enum('product','variants') NOT NULL,
 	`product_id` varchar(26),
@@ -18,7 +18,7 @@ CREATE TABLE `purchasing_guidance` (
 	CONSTRAINT `purchasing_guidance_id` PRIMARY KEY(`id`)
 );
 --> statement-breakpoint
-CREATE TABLE `purchasing_guidance_variants` (
+CREATE TABLE IF NOT EXISTS `purchasing_guidance_variants` (
 	`id` varchar(26) NOT NULL,
 	`guidance_id` varchar(26) NOT NULL,
 	`variant_id` varchar(26),
@@ -26,6 +26,34 @@ CREATE TABLE `purchasing_guidance_variants` (
 	`label` varchar(300),
 	CONSTRAINT `purchasing_guidance_variants_id` PRIMARY KEY(`id`),
 	CONSTRAINT `pgv_guidance_variant_unique` UNIQUE(`guidance_id`,`variant_id`)
+);
+--> statement-breakpoint
+-- Existing ID columns can have a different collation from the database default.
+-- Align only the new reference columns before adding their foreign keys.
+SELECT
+  MAX(CASE WHEN TABLE_NAME = 'products' THEN CONCAT('CHARACTER SET ', CHARACTER_SET_NAME, ' COLLATE ', COLLATION_NAME) END),
+  MAX(CASE WHEN TABLE_NAME = 'vendors' THEN CONCAT('CHARACTER SET ', CHARACTER_SET_NAME, ' COLLATE ', COLLATION_NAME) END),
+  MAX(CASE WHEN TABLE_NAME = 'users' THEN CONCAT('CHARACTER SET ', CHARACTER_SET_NAME, ' COLLATE ', COLLATION_NAME) END),
+  MAX(CASE WHEN TABLE_NAME = 'product_variants' THEN CONCAT('CHARACTER SET ', CHARACTER_SET_NAME, ' COLLATE ', COLLATION_NAME) END),
+  MAX(CASE WHEN TABLE_NAME = 'purchasing_guidance' THEN CONCAT('CHARACTER SET ', CHARACTER_SET_NAME, ' COLLATE ', COLLATION_NAME) END)
+INTO @pg_product_id_collation, @pg_vendor_id_collation, @pg_user_id_collation, @pg_variant_id_collation, @pg_id_collation
+FROM information_schema.COLUMNS
+WHERE TABLE_SCHEMA = DATABASE()
+  AND COLUMN_NAME = 'id'
+  AND TABLE_NAME IN ('products', 'vendors', 'users', 'product_variants', 'purchasing_guidance');
+--> statement-breakpoint
+EXECUTE IMMEDIATE CONCAT(
+  'ALTER TABLE `purchasing_guidance`
+    MODIFY COLUMN `product_id` varchar(26) ', @pg_product_id_collation, ' NULL,
+    MODIFY COLUMN `vendor_id` varchar(26) ', @pg_vendor_id_collation, ' NULL,
+    MODIFY COLUMN `created_by_user_id` varchar(26) ', @pg_user_id_collation, ' NULL,
+    MODIFY COLUMN `retired_by_user_id` varchar(26) ', @pg_user_id_collation, ' NULL'
+);
+--> statement-breakpoint
+EXECUTE IMMEDIATE CONCAT(
+  'ALTER TABLE `purchasing_guidance_variants`
+    MODIFY COLUMN `guidance_id` varchar(26) ', @pg_id_collation, ' NOT NULL,
+    MODIFY COLUMN `variant_id` varchar(26) ', @pg_variant_id_collation, ' NULL'
 );
 --> statement-breakpoint
 ALTER TABLE `purchasing_guidance` ADD CONSTRAINT `purchasing_guidance_product_id_products_id_fk` FOREIGN KEY (`product_id`) REFERENCES `products`(`id`) ON DELETE set null ON UPDATE no action;--> statement-breakpoint
