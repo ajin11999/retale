@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PurchasingWarnings from "$lib/components/purchasing-warnings.svelte";
   import { dndzone, type DndEvent } from "svelte-dnd-action";
   import { flip } from "svelte/animate";
   import { fly } from "svelte/transition";
@@ -866,6 +867,12 @@
       </div>
     {/if}
 
+    {#if requisition.status !== "cancelled" && requisition.status !== "fully_ordered"}
+      <div class="max-w-5xl print:hidden">
+        <PurchasingWarnings variantIds={requisition.items.map((item: { variantId: string | null }) => item.variantId)} />
+      </div>
+    {/if}
+
     <div class="space-y-4 max-w-5xl">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="flex items-center gap-2">
@@ -945,6 +952,11 @@
               <label class="text-xs font-medium text-muted-foreground" for="variant-select">{t("requisitions.productVariant")}</label>
               <Combobox id="variant-select" options={variantOptions} bind:value={newItemVariantId} placeholder={t("requisitions.searchVariant")} />
             </div>
+            {#if newItemVariantId}
+              <div class="md:col-span-12">
+                <PurchasingWarnings variantIds={[newItemVariantId]} />
+              </div>
+            {/if}
             {#if !newItemVariantId}
               <div class="md:col-span-4 space-y-1">
                 <label class="text-xs font-medium text-muted-foreground" for="desc-input">{t("requisitions.nonStockDescription")}</label>
@@ -1186,6 +1198,9 @@
       </div>
 
       <div class="flex-1 overflow-auto px-5 py-4 space-y-3">
+        <PurchasingWarnings variantIds={bulkTab === "reorder"
+          ? suggestions.filter(row => reorderPicks[row.id]?.selected).map(row => row.variantId)
+          : Object.keys(stockPicks).filter(id => stockPicks[id]?.selected)} />
         {#if bulkTab === "reorder"}
           <p class="text-xs text-muted-foreground">
             {t("requisitions.reorderSubtitle")}

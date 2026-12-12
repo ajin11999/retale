@@ -456,6 +456,13 @@
       "when": 1796472808799,
       "tag": "0064_preferred_stock_destinations",
       "breakpoints": true
+    },
+    {
+      "idx": 65,
+      "version": "5",
+      "when": 1797039676937,
+      "tag": "0065_purchasing_guidance",
+      "breakpoints": true
     }
   ]
 }

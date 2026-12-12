@@ -109,6 +109,7 @@ test("uses the exact snapshot token for draft edits and returns the saved sectio
   const changes = { id: rfq.id, editToken, lines: [{ id: line.id, sectionName: "Brand", qtyRequested: 4 }] };
   const client = mockClient((name, variables) => {
     if (name === "CastRfq") return { rfqSnapshot: { editToken, rfq: savedRfq } };
+    if (name === "CastPurchasingGuidance") return { purchasingGuidanceForVariants: [] };
     expect(name).toBe("CastEditRfq");
     expect(variables).toEqual({ input: changes });
     return { editRfqDraft: { editToken: nextToken, rfq: savedRfq } };
@@ -237,6 +238,7 @@ test("requisition detail retains section and line order and distinguishes outsta
     { id: "cap", variantId: "cap-v", sectionId: "ngk", sortOrder: 5, qtyRequested: 4, qtyOrdered: 5 },
   ];
   const client = mockClient((name, variables, operation) => {
+    if (name === "CastPurchasingGuidance") return { purchasingGuidanceForVariants: [] };
     expect(name).toBe("CastRequisition");
     expect(operation).toBe("query");
     return { requisition: variables.id === "req"
@@ -261,8 +263,16 @@ test("purchase variant lookup distinguishes catalog text from exact vendor-code 
     { id: "m2", vendorId: "vendor-a", variantId: alternate.id, code: "NGK-02", variant: alternate },
     { id: "m3", vendorId: "vendor-a", variantId: "cap-c", code: "NGK-020" },
   ];
+  const warning = {
+    guidance: { vendorId: "vendor-a", vendorName: "Synthetic supplier", sourceType: "supplier_report", status: "discontinued" },
+    variantIds: [variant.id],
+  };
   const client = mockClient((name, variables, operation) => {
     expect(operation).toBe("query");
+    if (name === "CastPurchasingGuidance") {
+      expect(variables.variantIds).toContain(variant.id);
+      return { purchasingGuidanceForVariants: [warning] };
+    }
     if (name === "CastSearchVariants") {
       expect(variables).toEqual({ search: "NGK cap", limit: 2 });
       return { searchVariants: [variant, alternate] };
@@ -272,11 +282,11 @@ test("purchase variant lookup distinguishes catalog text from exact vendor-code 
     return { codesForVendor: mappings };
   });
   expect(await invoke("find_purchase_variants", { search: " NGK cap ", limit: 1 }, client)).toEqual({
-    matchedBy: "productSearch", hasMore: true, items: [variant],
+    matchedBy: "productSearch", hasMore: true, items: [variant], purchasingGuidance: [warning],
   });
   const vendorCode = { vendorId: "vendor-a", vendorCode: " ngk-02 " };
   expect(await invoke("find_purchase_variants", vendorCode, client)).toEqual({
-    matchedBy: "vendorCode", total: 2, hasMore: false, items: mappings.slice(0, 2),
+    matchedBy: "vendorCode", total: 2, hasMore: false, items: mappings.slice(0, 2), purchasingGuidance: [warning],
   });
   expect(await invoke("find_purchase_variants", { ...vendorCode, limit: 1 }, client)).toMatchObject({
     total: 2, hasMore: true, items: [mappings[0]],
@@ -284,7 +294,9 @@ test("purchase variant lookup distinguishes catalog text from exact vendor-code 
   expect(await invoke("find_purchase_variants", { ...vendorCode, vendorCode: "NGK-0" }, client)).toMatchObject({
     total: 0, items: [],
   });
-  await expect(invoke("find_purchase_variants", { search: "NGK", vendorId: "vendor-a" }, client)).rejects.toThrow("Invalid input");
+  expect(await invoke("find_purchase_variants", { search: "NGK cap", vendorId: "vendor-a", limit: 1 }, client))
+    .toMatchObject({ purchasingGuidance: [warning] });
+  expect(await invoke("get_purchasing_guidance", { variantIds: [variant.id], vendorId: "vendor-a" }, client)).toEqual([warning]);
   await expect(invoke("find_purchase_variants", { ...vendorCode, search: "NGK" }, client)).rejects.toThrow("Invalid input");
 });
 

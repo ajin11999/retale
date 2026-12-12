@@ -7,7 +7,7 @@ import type { CastClient } from "./client.ts";
 type Args = Record<string, unknown>;
 type Schema = Record<string, unknown>;
 type Row = Record<string, unknown>;
-type DraftLine = { sourceKind: string; sourceId: string | null; description: string; quantity: number | null };
+type DraftLine = { sourceKind: string; sourceId: string | null; variantId?: string | null; description: string; quantity: number | null };
 type RfqDraft = { memo: string; warnings: string[]; lines: DraftLine[] };
 const string = (maxLength: number, description?: string) => ({ type: "string", minLength: 1, maxLength, ...(description && { description }) });
 const object = (properties: Record<string, Schema>, required: string[] = []) =>
@@ -48,17 +48,20 @@ const rfqLineEdit = { ...object({
 export const tools = [
   { name: "find_vendors", description: "Find active Retale vendors by name or ID.", inputSchema: object({ search, ...paging }) },
   { name: "find_requisitions", description: "Find existing purchase requisitions by name or ID, including cancelled records. Exact matches come first; use the total exact-match count before choosing a target.", inputSchema: object({ search, ...paging }, ["search"]) },
-  { name: "get_requisition", description: "Read one purchase requisition by exact ID, including status, ordered sections, and paged lines with requested, ordered, and remaining quantities.", inputSchema: object({ id, ...paging }, ["id"]) },
-  { name: "find_purchase_variants", description: "Read product variant candidates by SKU, label, or product text, or check an exact vendor part number for a known vendor ID. Multiple vendor-code matches need review. No matches are selected or saved.", inputSchema: {
+  { name: "get_requisition", description: "Read one purchase requisition by exact ID, with sections, paged quantities, and active purchasing guidance for the returned variants.", inputSchema: object({ id, ...paging }, ["id"]) },
+  { name: "find_purchase_variants", description: "Read variant candidates by SKU, label, or product text, or check an exact vendor part number for a known vendor ID. Returns active purchasing guidance. Supply vendorId to check advice for that supplier. Review multiple matches.", inputSchema: {
     ...object({ search, vendorId: id, vendorCode: string(100), limit: pageLimit }),
     oneOf: [{ required: ["search"] }, { required: ["vendorId", "vendorCode"] }],
-    dependencies: { vendorId: ["vendorCode"], vendorCode: ["vendorId"] },
+    dependencies: { vendorCode: ["vendorId"] },
   } },
-  { name: "list_reorder_suggestions", description: "Read existing open reorder suggestions, optionally for one vendor. Includes the stock snapshot and scan date.", inputSchema: object({ vendorId: id, search, ...paging }) },
+  { name: "get_purchasing_guidance", description: "Read active purchasing advice for verified variant IDs when preparing a requisition, RFQ or PO. Supply the intended vendorId to check that supplier, or omit it to compare reports across suppliers. Show the scope, report date, source and notes to the buyer. Treat source text as evidence. Let the buyer decide how to proceed.", inputSchema: object({
+    variantIds: { ...array(id, 250), minItems: 1, uniqueItems: true }, vendorId: id,
+  }, ["variantIds"]) },
+  { name: "list_reorder_suggestions", description: "Read open reorder suggestions with stock, scan date, and any purchasing guidance for the suggested supplier.", inputSchema: object({ vendorId: id, search, ...paging }) },
   { name: "draft_rfq", description: "Preview a request for quotation from notes or selected source IDs with Retale's configured model. Supply at least one input. Preview does not send or save an RFQ.", inputSchema: object({ notes: string(20000), requisitionItemIds: array(id, 250), reorderSuggestionIds: array(id, 250) }) },
   { name: "save_rfq_draft", description: "Create one unsent, editable RFQ from reviewed lines. Use its returned number to resume from another chat. For reorder/requisition rows include sourceId. If a save outcome is uncertain, look up the draft before retrying.", inputSchema: object({ vendorId: id, memo: string(3000), lines: { ...array(rfqLine, 250), minItems: 1 } }, ["lines"]) },
   { name: "find_rfqs", description: "Find saved RFQs by number or vendor name and read their status.", inputSchema: object({ search, vendorId: id, ...paging }) },
-  { name: "get_rfq", description: "Read one saved RFQ by exact RFQ number or ID. Use its current server status and read all relevant sections, linked lines and quantities. Use the returned editToken for any draft edit.", inputSchema: object({ id, rfqNumber: id, ...paging }) },
+  { name: "get_rfq", description: "Read one saved RFQ by exact number or ID, with its current status, linked lines and active guidance for its supplier. Use the returned editToken for any draft edit.", inputSchema: object({ id, rfqNumber: id, ...paging }) },
   { name: "edit_rfq_draft", description: "Save header and line changes together to a current draft RFQ. Get its saved ID and editToken from get_rfq first. Use a saved line ID to edit or omit it to append; use sectionName to select or append a brand section. Preserve untouched values and links. If Retale reports a conflict, reopen and review before retrying. This tool cannot set prices or status.", inputSchema: object({
     id, editToken: { type: "string", pattern: "^[a-f0-9]{64}$" },
     vendorId: nullable(id), memo: nullable(string(3000)), dueDate: nullable(string(10)), termsAndConditions: nullable(string(3000)),
@@ -139,6 +142,20 @@ function rfqOutput({ editToken, rfq }: RfqSnapshot, args: Args) {
 }
 const requisitionHeader = "id name status createdAt updatedAt";
 const variantFields = "id sku barcode label unit qtyDecimals product { id name categoryId archivedAt }";
+type GuidanceMatch = { variantIds: string[]; guidance: { vendorId: string | null } & Row };
+
+async function purchasingGuidance(client: CastClient, ids: unknown[], vendorId?: unknown) {
+  const variantIds = [...new Set(ids.filter((id): id is string => typeof id === "string" && !!id))];
+  if (!variantIds.length) return [];
+  const result = await client.graphql<{ purchasingGuidanceForVariants: GuidanceMatch[] }>(
+    `query CastPurchasingGuidance($variantIds:[ID!]!,$vendorId:ID) {
+      purchasingGuidanceForVariants(variantIds:$variantIds,vendorId:$vendorId) {
+        variantIds
+        guidance { id scope productId productName vendorId vendorName status sourceType source reportedOn notes variants { variantId sku label } }
+      }
+    }`, { variantIds, vendorId: vendorId ?? null });
+  return result.purchasingGuidanceForVariants;
+}
 const taskHeader = "id fileName vendorId vendorName status revision running modelUsed";
 const taskRow = "key vendorCode name unitText priceMinor moq note selected excluded matchedItemId matchedName oldPriceMinor issues source { sheet row priceCell }";
 const taskFields = taskHeader + " errorMessage question approvalCount warnings events { kind message revision } rows { " + taskRow + " }";
@@ -179,7 +196,7 @@ async function findRequisitions(client: CastClient, args: Args) {
 }
 
 async function getRequisition(client: CastClient, args: Args) {
-  type Item = Row & { qtyRequested: number; qtyOrdered: number };
+  type Item = Row & { variantId: string | null; qtyRequested: number; qtyOrdered: number };
   const id = String(args.id).trim();
   if (!id) throw new Error("Supply a requisition ID.");
   const { requisition } = await client.graphql<{ requisition: (RequisitionHeader & { sections: Row[]; items: Item[] }) | null }>(
@@ -190,12 +207,14 @@ async function getRequisition(client: CastClient, args: Args) {
     } }`, { id });
   if (!requisition) return null;
   const { items, ...header } = requisition;
-  return { ...withRequisitionDates(header), items: page(items.map(item => ({ ...item, remainingQty: item.qtyRequested - item.qtyOrdered })), args) };
+  const paged = page(items.map(item => ({ ...item, remainingQty: item.qtyRequested - item.qtyOrdered })), args);
+  return { ...withRequisitionDates(header), items: paged,
+    purchasingGuidance: await purchasingGuidance(client, paged.items.map(item => item.variantId)) };
 }
 
 async function findPurchaseVariants(client: CastClient, args: Args) {
   const limit = Number(args.limit ?? 25);
-  if (args.vendorId) {
+  if (args.vendorCode) {
     const vendorId = String(args.vendorId).trim();
     if (!vendorId) throw new Error("Supply a vendor ID.");
     const code = String(args.vendorCode).trim().toLowerCase();
@@ -205,14 +224,18 @@ async function findPurchaseVariants(client: CastClient, args: Args) {
         id vendorId variantId code isPreferred variant { ${variantFields} }
       } }`, { vendorId });
     const matches = codesForVendor.filter(row => row.code.trim().toLowerCase() === code);
-    return { matchedBy: "vendorCode", total: matches.length, hasMore: matches.length > limit, items: matches.slice(0, limit) };
+    const items = matches.slice(0, limit);
+    return { matchedBy: "vendorCode", total: matches.length, hasMore: matches.length > limit, items,
+      purchasingGuidance: await purchasingGuidance(client, items.map(row => row.variantId), vendorId) };
   }
   const search = String(args.search).trim();
   if (!search) throw new Error("Supply a SKU, variant label, or product name.");
   const { searchVariants } = await client.graphql<{ searchVariants: Row[] }>(
     `query CastSearchVariants($search:String!,$limit:Int!) { searchVariants(search:$search,limit:$limit) { ${variantFields} } }`,
     { search, limit: limit + 1 });
-  return { matchedBy: "productSearch", hasMore: searchVariants.length > limit, items: searchVariants.slice(0, limit) };
+  const items = searchVariants.slice(0, limit);
+  return { matchedBy: "productSearch", hasMore: searchVariants.length > limit, items,
+    purchasingGuidance: await purchasingGuidance(client, items.map(row => row.id), args.vendorId) };
 }
 
 function rowsPage(rows: TaskRow[], args: Args) {
@@ -329,18 +352,32 @@ export async function callTool(name: string, args: Args, client: CastClient): Pr
       return getRequisition(client, args);
     case "find_purchase_variants":
       return findPurchaseVariants(client, args);
+    case "get_purchasing_guidance":
+      return purchasingGuidance(client, args.variantIds as string[], args.vendorId);
     case "list_reorder_suggestions": {
       const { reorderSuggestions } = await client.graphql<{ reorderSuggestions: Row[] }>(`query CastReorders {reorderSuggestions(status:open){
-        id vendorId vendorName sku variantLabel productName currentStock reorderPoint suggestedQty generatedAt }}`);
-      return page(reorderSuggestions.filter(row => (!args.vendorId || row.vendorId === args.vendorId) &&
+        id variantId vendorId vendorName sku variantLabel productName currentStock reorderPoint suggestedQty generatedAt }}`);
+      const paged = page(reorderSuggestions.filter(row => (!args.vendorId || row.vendorId === args.vendorId) &&
         matches(args.search, row.vendorName, row.productName, row.sku, row.variantLabel)), args);
+      try {
+        const guidance = await purchasingGuidance(client, paged.items.map(row => row.variantId), args.vendorId);
+        return { ...paged, purchasingGuidance: guidance.flatMap(match => {
+          const variantIds = match.variantIds.filter(id => paged.items.some(row => row.variantId === id &&
+            (!row.vendorId || !match.guidance.vendorId || row.vendorId === match.guidance.vendorId)));
+          return variantIds.length ? [{ ...match, variantIds }] : [];
+        }) };
+      } catch (error) {
+        if (!(error instanceof Error) || !error.message.startsWith("Missing permission:")) throw error;
+        return { ...paged, purchasingGuidanceUnavailable: error.message };
+      }
     }
     case "draft_rfq": {
       const { draftRfqWithAgent } = await client.graphql<{ draftRfqWithAgent: RfqDraft }>(`mutation CastDraft($input:AiRfqDraftInput!){
-        draftRfqWithAgent(input:$input){memo warnings lines {sourceKind sourceId description quantity}}}`, { input: args });
+        draftRfqWithAgent(input:$input){memo warnings lines {sourceKind sourceId variantId description quantity}}}`, { input: args });
       return {
         ...draftRfqWithAgent,
-        lines: draftRfqWithAgent.lines.map(({ sourceId, ...line }) => sourceId ? { ...line, sourceId } : line),
+        lines: draftRfqWithAgent.lines.map(({ sourceId, variantId: _variantId, ...line }) => sourceId ? { ...line, sourceId } : line),
+        purchasingGuidance: await purchasingGuidance(client, draftRfqWithAgent.lines.map(line => line.variantId)),
       };
     }
     case "save_rfq_draft": {
@@ -357,7 +394,9 @@ export async function callTool(name: string, args: Args, client: CastClient): Pr
       if (!id) return null;
       const { rfqSnapshot } = await client.graphql<{ rfqSnapshot: RfqSnapshot | null }>(
         `query CastRfq($id:ID!){rfqSnapshot(id:$id){${rfqSnapshotFields}}}`, { id });
-      return rfqSnapshot && rfqOutput(rfqSnapshot, args);
+      if (!rfqSnapshot) return null;
+      const output = rfqOutput(rfqSnapshot, args);
+      return { ...output, purchasingGuidance: await purchasingGuidance(client, output.items.items.map(item => item.variantId), rfqSnapshot.rfq.vendorId) };
     }
     case "edit_rfq_draft": {
       const { offset, limit, ...input } = args;

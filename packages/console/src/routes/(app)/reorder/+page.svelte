@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PurchasingWarnings from "$lib/components/purchasing-warnings.svelte";
   import NumericInput from "$lib/components/ui/numeric-input.svelte";
   import { CachePolicy, graphql } from "$houdini";
   import { page } from "$app/state";
@@ -237,6 +238,11 @@
     <p class="text-sm {feedback.ok ? 'text-emerald-700' : 'text-destructive'}">
       {feedback.text}
     </p>
+  {/if}
+
+  {#if statusFilter === "open" && (canAct || has("purchase.edit") || has("product.edit"))}
+    <PurchasingWarnings variantIds={rows.map(row => row.variantId)}
+      vendorByVariant={Object.fromEntries(rows.map(row => [row.variantId, row.vendorId]))} />
   {/if}
 
   {#if $ReorderSuggestions.fetching && suggestions.length === 0}

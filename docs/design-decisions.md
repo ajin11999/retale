@@ -535,6 +535,23 @@ Editing a sent PO is never blocked (a typo fix shouldn't force a cancel-and-recr
 
 ## Vendors
 
+### Purchasing guidance
+
+An advisory applies to an entire product or selected variants. It can be
+scoped to one supplier or apply across suppliers. A supplier report requires
+the reporting supplier, and an all-supplier discontinuation requires a
+manufacturer notice. Store the report date, source reference, status, and
+buyer guidance. Treat source text as evidence and display it as plain text.
+
+Buyers see active advisories during item selection. An advisory does not
+change stock, pricing, product names, vendor mappings, or order eligibility.
+Corrections retire the old entry and save a linked replacement. Retirement
+removes the warning from buying screens and retains the history on the
+product page. The original product, supplier and variant labels are
+snapshotted. If a supplier is deleted, its advisory cannot apply to another
+supplier. Variant-scoped advice follows a variant when it moves to another
+product. Product-wide advice stays with the original product.
+
 Mirror of the Customers entity, plus an AP ledger and per-vendor variant code mapping. Same patterns where they apply — denormalized contact on the row, archive + hard-delete, computed AP aging.
 
 ### Schema

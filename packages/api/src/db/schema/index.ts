@@ -22,6 +22,7 @@ export * from "./transfers.ts";
 export * from "./reorder.ts";
 export * from "./catalog.ts";
 export * from "./purchase-alerts.ts";
+export * from "./purchasing-guidance.ts";
 export * from "./product-alerts.ts";
 export * from "./business.ts";
 export * from "./addresses.ts";

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PurchasingWarnings from "$lib/components/purchasing-warnings.svelte";
   import NumericInput from "$lib/components/ui/numeric-input.svelte";
   import { tick } from "svelte";
   import { fly } from "svelte/transition";
@@ -2421,6 +2422,10 @@
         </p>
       {/if}
 
+      {#if purchase.status === "open"}
+        <PurchasingWarnings variantIds={items.map(item => item.variantId)} vendorId={form.vendorId || null} />
+      {/if}
+
       {#snippet lineForm()}
         {#if itemDraft}
           <div class="space-y-3 rounded-md border bg-background p-4">
@@ -2445,6 +2450,7 @@
                     focusLineField("line-qty");
                   }}
                 />
+                <PurchasingWarnings variantIds={[itemDraft.variantId]} vendorId={form.vendorId || null} />
                 {#if duplicateExistingLine}
                   <div class="mt-1 flex items-start gap-2 rounded border border-amber-200 bg-amber-50 p-2 text-xs text-amber-800">
                     <AlertTriangle class="size-4 shrink-0 text-amber-600" />
@@ -3072,6 +3078,7 @@
                     if (id && r.unitCostMinor == null) r.unitCostMinor = prefillCost(id);
                   }}
                 />
+                <PurchasingWarnings variantIds={[r.variantId]} vendorId={form.vendorId || null} />
                 <div class="mt-2 flex gap-2">
                   <Input
                     bind:value={r.description}
@@ -3394,6 +3401,7 @@
                             bind:value={resourceRows[idx].variantId}
                             placeholder={t("purchaseDetail.searchProduct")}
                           />
+                          <PurchasingWarnings variantIds={[resourceRows[idx].variantId]} vendorId={resourceDestVendorId || null} />
                         </div>
                       {:else}
                         <div class="w-56">
@@ -3452,6 +3460,7 @@
 
 {#if purchase}
 <PullRequisitionModal 
+  vendorId={form.vendorId || null}
   bind:open={pullModalOpen} 
   purchaseId={purchase.id} 
   products={$RefData.data?.products ?? []} 

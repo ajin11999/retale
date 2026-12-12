@@ -1,4 +1,5 @@
 <script lang="ts">
+  import GuidanceEvidence from "$lib/components/purchasing-guidance-evidence.svelte";
   import NumericInput from "$lib/components/ui/numeric-input.svelte";
   import { CachePolicy, graphql } from "$houdini";
   import { goto } from "$app/navigation";
@@ -19,6 +20,10 @@
   // supplied by +page.ts through `data` (route-store wiring is unavailable).
   graphql(`
     query VendorDetail($id: ID!) {
+      vendorPurchasingGuidance(vendorId: $id) {
+        id productId productName vendorName scope status sourceType source reportedOn notes
+        variants { sku label }
+      }
       vendor(id: $id) {
         id
         name
@@ -716,6 +721,15 @@
         </Button>
       </div>
     </div>
+
+    {#if $VendorDetail.data?.vendorPurchasingGuidance.length}
+      <section class="space-y-2 rounded-md border border-amber-500/50 bg-amber-500/5 p-4 text-sm">
+        <h2 class="font-semibold">{t("purchasingGuidance.title")}</h2>
+        {#each $VendorDetail.data.vendorPurchasingGuidance as guidance (guidance.id)}
+          <GuidanceEvidence {guidance} productLink={has("product.edit")} />
+        {/each}
+      </section>
+    {/if}
 
     {#if feedback}
       <p class="text-sm {feedback.ok ? 'text-emerald-700' : 'text-destructive'}">

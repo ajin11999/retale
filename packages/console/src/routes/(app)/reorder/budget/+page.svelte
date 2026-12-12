@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PurchasingWarnings from "$lib/components/purchasing-warnings.svelte";
   import { CachePolicy, graphql } from "$houdini";
   import Button from "$lib/components/ui/button.svelte";
   import Badge from "$lib/components/ui/badge.svelte";
@@ -208,6 +209,8 @@
   {#if busy}
     <p class="text-sm text-muted-foreground">{t("reorder.calculating")}</p>
   {:else if plan}
+    <PurchasingWarnings variantIds={plan.lines.map(line => line.variantId)}
+      vendorByVariant={Object.fromEntries(plan.lines.map(line => [line.variantId, line.vendorId]))} />
     <div class="grid grid-cols-2 gap-4">
       <div class="rounded-lg border bg-card p-4">
         <p class="text-sm text-muted-foreground mb-1">{t("reorder.totalEstimatedCost")}</p>

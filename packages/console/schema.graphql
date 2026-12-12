@@ -53,6 +53,14 @@ type Query {
   Match a supplier invoice against a PO and preview qty/cost diffs and rounding deltas.
   """
   previewInvoiceReprice(purchaseId: ID!, invoice: InvoiceInput!): InvoiceRepricePreview!
+  productPurchasingGuidance(productId: ID!, includeRetired: Boolean = false): [PurchasingGuidance!]!
+  vendorPurchasingGuidance(vendorId: ID!): [PurchasingGuidance!]!
+  purchasingGuidanceSuppliers: [PurchasingGuidanceSupplier!]!
+
+  """
+  Match active advice to known variants. With a vendor, include all-supplier advice and reports for that vendor.
+  """
+  purchasingGuidanceForVariants(variantIds: [ID!]!, vendorId: ID): [PurchasingGuidanceMatch!]!
   deliveries(status: DeliveryStatus, kind: DeliveryKind): [PurchaseDelivery!]!
   delivery(id: ID!): PurchaseDelivery
   customers(includeArchived: Boolean): [Customer!]!
@@ -399,6 +407,8 @@ type Mutation {
   Apply a matched supplier invoice reprice to a PO through repricePurchase.
   """
   applyInvoiceReprice(purchaseId: ID!, invoiceId: ID, invoice: InvoiceInput!, reason: String!): PurchaseRepriceResult!
+  savePurchasingGuidance(input: PurchasingGuidanceInput!): PurchasingGuidance!
+  retirePurchasingGuidance(id: ID!): Boolean!
 
   """
   targetLocationId is required for an arrival (the default kind) and must be absent for a transit hop.
@@ -1516,6 +1526,79 @@ input PurchaseItemCostUpdate {
   discount: String
   taxPct: Int
   unitCostMinor: Float!
+}
+
+enum PurchasingGuidanceScope {
+  product
+  variants
+}
+
+enum PurchasingGuidanceStatus {
+  unavailable
+  backordered
+  discontinued
+  source_alternative
+}
+
+enum PurchasingGuidanceSource {
+  supplier_report
+  manufacturer_notice
+  buyer_observation
+}
+
+type PurchasingGuidanceVariant {
+  id: ID!
+  variantId: ID
+  sku: String!
+  label: String
+}
+
+type PurchasingGuidance {
+  id: ID!
+  scope: PurchasingGuidanceScope!
+  productId: ID
+  productName: String!
+  vendorId: ID
+  vendorName: String
+  status: PurchasingGuidanceStatus!
+  sourceType: PurchasingGuidanceSource!
+  source: String!
+  reportedOn: String!
+  notes: String
+  createdAt: String!
+  createdByUserId: ID
+  retiredAt: String
+  retiredByUserId: ID
+  supersedesId: ID
+  variants: [PurchasingGuidanceVariant!]!
+}
+
+type PurchasingGuidanceMatch {
+  guidance: PurchasingGuidance!
+  variantIds: [ID!]!
+}
+
+type PurchasingGuidanceSupplier {
+  id: ID!
+  name: String!
+}
+
+input PurchasingGuidanceInput {
+  productId: ID!
+
+  """
+  Omit or supply an empty list to apply the guidance to the whole product.
+  """
+  variantIds: [ID!]
+  vendorId: ID
+  status: PurchasingGuidanceStatus!
+  sourceType: PurchasingGuidanceSource!
+  source: String!
+  reportedOn: String!
+  notes: String
+
+  """Retire this record and create its replacement in the same transaction."""
+  replacesId: ID
 }
 
 enum DeliveryStatus {

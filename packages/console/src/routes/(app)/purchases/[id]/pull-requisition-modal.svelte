@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PurchasingWarnings from "$lib/components/purchasing-warnings.svelte";
   import { graphql } from "$houdini";
   import Button from "$lib/components/ui/button.svelte";
   import Combobox from "$lib/components/ui/combobox.svelte";
@@ -8,12 +9,14 @@
   let { 
     open = $bindable(false), 
     purchaseId, 
+    vendorId = null,
     products = [],
     prefillCost = (id: string) => 0,
     onAdd 
   }: { 
     open: boolean; 
     purchaseId: string;
+    vendorId?: string | null;
     products: any[];
     prefillCost?: (variantId: string) => number;
     onAdd: () => void;
@@ -142,6 +145,8 @@
       </div>
 
       <div class="overflow-y-auto p-4 sm:p-6 space-y-4">
+        <PurchasingWarnings variantIds={selectedItems.map(selected =>
+          requisition?.items.find((item: { id: string; variantId: string | null }) => item.id === selected.id)?.variantId)} {vendorId} />
         <div class="space-y-1">
           <label class="text-sm font-medium">{t("pullRequisition.selectRequisition")}</label>
           <Combobox options={reqOptions} bind:value={selectedReqId} placeholder={t("pullRequisition.searchRequisitions")} />

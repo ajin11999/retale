@@ -41,6 +41,14 @@ checks, concurrent draft edits, and stale actions after an RFQ status change.
 bash scripts/retale-dev-host.sh bun --no-env-file run packages/console/scripts/retale-dev-rfq-draft-smoke.ts
 ```
 
+Run the supplier availability smoke to verify evidence, supplier and variant
+scope, corrections, retirement, Cast reads, and the buying screens in
+Chromium. It uses and removes its own synthetic catalog and purchasing rows.
+
+```sh
+bash scripts/retale-dev-host.sh bun --no-env-file run packages/console/scripts/retale-dev-purchasing-guidance-smoke.ts
+```
+
 If image builds are unavailable, start just `mariadb` with the same Compose
 command and run these host commands. Run the last three in separate terminals
 with Bun and Node on the path.

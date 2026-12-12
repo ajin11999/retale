@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PurchasingGuidanceEditor from "$lib/components/purchasing-guidance-editor.svelte";
   import NumericInput from "$lib/components/ui/numeric-input.svelte";
   import { CachePolicy, ConsoleVariantLocationsStore, graphql } from "$houdini";
   import { page } from "$app/state";
@@ -1441,6 +1442,10 @@
         {t("products.readOnlyNotice")}
       </p>
     {/if}
+
+    {#key product.id}
+      <PurchasingGuidanceEditor productId={product.id} variants={product.variants} canManage={has("purchase.edit")} />
+    {/key}
 
     <!-- Product details -->
     <section class="space-y-4 rounded-lg border bg-card p-5">

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PurchasingWarnings from "$lib/components/purchasing-warnings.svelte";
   import { graphql } from "$houdini";
   import { goto } from "$app/navigation";
   import { page } from "$app/state";
@@ -1309,6 +1310,10 @@
       </div>
     </div>
 
+    {#if rfq.status !== "awarded" && rfq.status !== "cancelled"}
+      <PurchasingWarnings variantIds={rawItems.map(item => item.variantId)} vendorId={form.vendorId || null} />
+    {/if}
+
     <!-- Items & Sections Toolbar & Table -->
     <div class="space-y-4">
       <div class="flex items-center justify-between flex-wrap gap-3">
@@ -1412,6 +1417,9 @@
                 placeholder={t("rfqs.searchVariant")}
               />
             </label>
+            <div class="order-last col-span-4">
+              <PurchasingWarnings variantIds={[itemDraft.variantId]} vendorId={form.vendorId || null} />
+            </div>
             <label class="space-y-1 col-span-2">
               <span class="text-xs font-medium"
                 >{t("rfqs.descriptionNonStock")}</span
@@ -1885,6 +1893,9 @@
         </div>
 
       {:else if importStep === 2 && selectedPr}
+        <PurchasingWarnings variantIds={selectedPr.items
+          .filter((line: { id: string }) => importItemsMap[line.id]?.selected)
+          .map((line: { variantId: string | null }) => line.variantId)} vendorId={form.vendorId || null} />
         <div class="px-6 py-3 border-b bg-muted/20 flex items-center justify-between">
           <div class="flex items-center gap-3">
             <Button variant="ghost" size="sm" class="h-8 text-xs" onclick={() => (importStep = 1)}>

@@ -17,6 +17,7 @@ import * as productImagesDomain from "./product-images.ts";
 import * as productsDomain from "./products.ts";
 import * as purchaseAlertsDomain from "./purchase-alerts.ts";
 import * as purchasesDomain from "./purchases.ts";
+import * as purchasingGuidanceDomain from "./purchasing-guidance.ts";
 import * as quickPickerDomain from "./quick-picker.ts";
 import * as receivingDomain from "./receiving.ts";
 import * as reorderDomain from "./reorder.ts";
@@ -61,6 +62,7 @@ export const schema = createSchema<GraphQLContext>({
     stockDomain.typeDefs,
     vendorsDomain.typeDefs,
     purchasesDomain.typeDefs,
+    purchasingGuidanceDomain.typeDefs,
     deliveriesDomain.typeDefs,
     customersDomain.typeDefs,
     posDomain.typeDefs,
@@ -94,6 +96,7 @@ export const schema = createSchema<GraphQLContext>({
     stockDomain.resolvers,
     vendorsDomain.resolvers,
     purchasesDomain.resolvers,
+    purchasingGuidanceDomain.resolvers,
     deliveriesDomain.resolvers,
     customersDomain.resolvers,
     posDomain.resolvers,
