@@ -224,6 +224,7 @@ type Query {
   requisition(id: ID!): PurchaseRequisition
   rfqs(status: RfqStatus): [RequestForQuotation!]!
   rfq(id: ID!): RequestForQuotation
+  rfqSnapshot(id: ID!): RfqSnapshot
 }
 
 type Mutation {
@@ -724,7 +725,10 @@ type Mutation {
   createRfq(vendorId: ID, snapshotVendorName: String, date: String!, dueDate: String, memo: String, termsAndConditions: String): RequestForQuotation!
   createRfqFromRequisitions(vendorId: ID, snapshotVendorName: String, date: String!, dueDate: String, memo: String, termsAndConditions: String, requisitionItemIds: [ID!]!): RequestForQuotation!
   importRfqItemsFromRequisition(rfqId: ID!, items: [ImportRfqItemInput!]!): RequestForQuotation!
-  updateRfq(id: ID!, vendorId: ID, snapshotVendorName: String, date: String, dueDate: String, status: RfqStatus, memo: String, termsAndConditions: String): RequestForQuotation!
+  updateRfq(id: ID!, vendorId: ID, snapshotVendorName: String, date: String, dueDate: String, status: RfqStatus, expectedStatus: RfqStatus, memo: String, termsAndConditions: String): RequestForQuotation!
+
+  """Apply header and line changes atomically to a current draft."""
+  editRfqDraft(input: RfqDraftEdit!): RfqSnapshot!
   deleteRfq(id: ID!, draftOnly: Boolean = false): Boolean!
   createRfqSection(rfqId: ID!, name: String!): RfqSection!
   updateRfqSection(id: ID!, name: String!): RfqSection!
@@ -3097,6 +3101,38 @@ type RfqItem {
   targetUnitCostMinor: Float!
   quotedUnitCostMinor: Float!
   sortOrder: Int!
+}
+
+type RfqSnapshot {
+  """
+  Token for the exact saved RFQ header, sections, lines and workflow links returned here.
+  """
+  editToken: String!
+  rfq: RequestForQuotation!
+}
+
+input RfqDraftLineEdit {
+  """Omit to append a new line."""
+  id: ID
+
+  """
+  Omit to keep the current section, pass null to ungroup, or name a section to use or append.
+  """
+  sectionName: String
+  requisitionItemId: ID
+  variantId: ID
+  description: String
+  qtyRequested: Float
+}
+
+input RfqDraftEdit {
+  id: ID!
+  editToken: String!
+  vendorId: ID
+  memo: String
+  dueDate: String
+  termsAndConditions: String
+  lines: [RfqDraftLineEdit!]
 }
 
 input ImportRfqItemInput {

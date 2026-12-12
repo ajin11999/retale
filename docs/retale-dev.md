@@ -32,6 +32,15 @@ bash scripts/retale-dev-host.sh bun --no-env-file run packages/console/scripts/r
 bash scripts/retale-dev-host.sh bun --no-env-file run packages/console/scripts/retale-dev-smoke.ts
 ```
 
+Run the Cast RFQ draft and console regression smoke with the seeded dev stack
+and Playwright Chromium. It creates and cleans up its own synthetic requisition
+and RFQ. It verifies linked lines, vendor codes in the print view, permission
+checks, concurrent draft edits, and stale actions after an RFQ status change.
+
+```sh
+bash scripts/retale-dev-host.sh bun --no-env-file run packages/console/scripts/retale-dev-rfq-draft-smoke.ts
+```
+
 If image builds are unavailable, start just `mariadb` with the same Compose
 command and run these host commands. Run the last three in separate terminals
 with Bun and Node on the path.

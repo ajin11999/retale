@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { db } from "../lib/db.ts";
@@ -22,6 +23,7 @@ export type RfqErrorCode =
   | "SECTION_NOT_FOUND"
   | "ITEM_NOT_FOUND"
   | "INVALID_INPUT"
+  | "CONFLICT"
   | "NOT_EDITABLE"
   | "ALREADY_AWARDED";
 
@@ -37,6 +39,26 @@ export type RfqTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
 type Rfq = typeof requestForQuotations.$inferSelect;
 type Section = typeof rfqSections.$inferSelect;
 type Item = typeof rfqItems.$inferSelect;
+type Status = Rfq["status"];
+
+type DraftLineEdit = {
+  id?: string | null;
+  sectionName?: string | null;
+  requisitionItemId?: string | null;
+  variantId?: string | null;
+  description?: string | null;
+  qtyRequested?: number | null;
+};
+
+type DraftEdit = {
+  id: string;
+  editToken: string;
+  vendorId?: string | null;
+  memo?: string | null;
+  dueDate?: string | null;
+  termsAndConditions?: string | null;
+  lines?: DraftLineEdit[] | null;
+};
 
 async function loadRfq(id: string, executor: typeof db | RfqTransaction = db): Promise<Rfq> {
   const row = await executor.query.requestForQuotations.findFirst({
@@ -47,6 +69,147 @@ async function loadRfq(id: string, executor: typeof db | RfqTransaction = db): P
 }
 
 export { loadRfq as getRfq };
+
+async function snapshotRfq(rfq: Rfq, tx: RfqTransaction, lock = false) {
+  const sectionQuery = tx.select().from(rfqSections).where(eq(rfqSections.rfqId, rfq.id))
+    .orderBy(asc(rfqSections.sortOrder), asc(rfqSections.id));
+  const itemQuery = tx.select().from(rfqItems).where(eq(rfqItems.rfqId, rfq.id))
+    .orderBy(asc(rfqItems.sortOrder), asc(rfqItems.id));
+  const sections = await (lock ? sectionQuery.for("update") : sectionQuery);
+  const items = await (lock ? itemQuery.for("update") : itemQuery);
+  const [purchase] = await tx.select({ id: purchases.id }).from(purchases).where(eq(purchases.rfqId, rfq.id));
+  const [review] = await tx.select({ id: invoiceReviews.id }).from(invoiceReviews).where(eq(invoiceReviews.rfqId, rfq.id));
+  const document = { ...rfq, sections, items, purchaseId: purchase?.id ?? null, hasInvoiceReview: Boolean(review) };
+  const editToken = createHash("sha256").update(JSON.stringify(document)).digest("hex");
+  return { editToken, rfq: document };
+}
+
+export async function getRfqSnapshot(id: string) {
+  return db.transaction(async (tx) => snapshotRfq(await loadRfq(id, tx), tx));
+}
+
+export async function editDraft(input: DraftEdit) {
+  const lines = input.lines ?? [];
+  const { id, editToken, vendorId, memo, dueDate, termsAndConditions } = input;
+  if (lines.length > 250 || (!lines.length && [vendorId, memo, dueDate, termsAndConditions].every(value => value === undefined))) {
+    throw new RfqError("INVALID_INPUT", "Supply header changes or up to 250 line edits.");
+  }
+  if ([memo, termsAndConditions].some(value => (value?.length ?? 0) > 3000)) {
+    throw new RfqError("INVALID_INPUT", "Limit the memo and terms to 3,000 characters each.");
+  }
+  if (dueDate != null && (!/^\d{4}-\d{2}-\d{2}$/.test(dueDate) || !Number.isFinite(Date.parse(dueDate)) ||
+      new Date(dueDate).toISOString().slice(0, 10) !== dueDate)) {
+    throw new RfqError("INVALID_INPUT", "Enter a valid due date as YYYY-MM-DD.");
+  }
+
+  return db.transaction(async (tx) => {
+    const header = await lockRfqForConversion(tx, id);
+    if (header.status !== "draft") {
+      throw new RfqError("NOT_EDITABLE", `RFQ is ${header.status}. Cast can edit only drafts.`);
+    }
+    const current = await snapshotRfq(header, tx, true);
+    if (current.rfq.purchaseId) throw new RfqError("NOT_EDITABLE", "This RFQ is linked to a purchase.");
+    if (current.editToken !== editToken) {
+      throw new RfqError("CONFLICT", "This RFQ changed. Reopen it and review the changes before retrying.");
+    }
+    if (vendorId !== undefined && vendorId !== header.vendorId) {
+      if (current.rfq.hasInvoiceReview) throw new RfqError("NOT_EDITABLE", "The invoice review is linked to this vendor.");
+      const vendor = vendorId === null ? null : await tx.query.vendors.findFirst({ where: eq(vendors.id, vendorId) });
+      if (vendorId !== null && (!vendor || vendor.archivedAt)) {
+        throw new RfqError("INVALID_INPUT", "Choose an active vendor.");
+      }
+      await tx.update(requestForQuotations).set({ vendorId, snapshotVendorName: vendor?.name ?? "Unspecified Vendor" })
+        .where(eq(requestForQuotations.id, id));
+    }
+    const patch = {
+      ...(memo !== undefined && { memo: memo?.trim() || null }),
+      ...(dueDate !== undefined && { dueDate }),
+      ...(termsAndConditions !== undefined && { termsAndConditions: termsAndConditions?.trim() || null }),
+    };
+    if (Object.keys(patch).length) await tx.update(requestForQuotations).set(patch).where(eq(requestForQuotations.id, id));
+    if (lines.length) await editDraftLines(id, lines, current.rfq, tx);
+    return snapshotRfq(await loadRfq(id, tx), tx);
+  });
+}
+
+async function editDraftLines(id: string, edits: DraftLineEdit[], rfq: { items: Item[]; sections: Section[] }, tx: RfqTransaction) {
+  const items = new Map(rfq.items.map(item => [item.id, item]));
+  const sections = [...rfq.sections];
+  let nextItemOrder = Math.max(-1, ...rfq.items.map(item => item.sortOrder)) + 1;
+  let nextSectionOrder = Math.max(-1, ...sections.map(section => section.sortOrder)) + 1;
+  const editedIds = new Set<string>();
+  const checkedSources = new Map<string, number>();
+
+  for (const edit of edits) {
+    const item = edit.id == null ? undefined : items.get(edit.id);
+    if (edit.id != null && (!item || editedIds.has(edit.id))) {
+      throw new RfqError("INVALID_INPUT", "Use a line ID from this RFQ at most once.");
+    }
+
+    let variantId = edit.variantId === undefined ? item?.variantId ?? null : edit.variantId;
+    const requisitionItemId = edit.requisitionItemId === undefined ? item?.requisitionItemId ?? null : edit.requisitionItemId;
+    if (requisitionItemId && (!item || edit.requisitionItemId !== undefined || edit.variantId !== undefined || edit.qtyRequested !== undefined)) {
+      const [source] = await tx.select({ item: purchaseRequisitionItems, status: purchaseRequisitions.status })
+        .from(purchaseRequisitionItems)
+        .innerJoin(purchaseRequisitions, eq(purchaseRequisitions.id, purchaseRequisitionItems.requisitionId))
+        .where(eq(purchaseRequisitionItems.id, requisitionItemId)).for("update");
+      if (!source || !["draft", "open", "partially_ordered"].includes(source.status)) {
+        throw new RfqError("CONFLICT", "A requisition line is no longer available. Reopen the requisition.");
+      }
+      if (edit.variantId === undefined && variantId === null && requisitionItemId !== item?.requisitionItemId) {
+        variantId = source.item.variantId;
+      }
+      if (variantId !== source.item.variantId) {
+        throw new RfqError("INVALID_INPUT", "The RFQ variant must match the linked requisition line.");
+      }
+      checkedSources.set(requisitionItemId, source.item.qtyRequested - source.item.qtyOrdered);
+    }
+    if (item?.reorderSuggestionId && variantId !== item.variantId) {
+      throw new RfqError("INVALID_INPUT", "Keep the variant on a line linked to a reorder suggestion.");
+    }
+    const description = edit.description === undefined ? item?.description ?? null : edit.description?.trim() || null;
+    if ((!variantId && !description) || (description?.length ?? 0) > 300) {
+      throw new RfqError("INVALID_INPUT", "Non-stock lines need a description of up to 300 characters.");
+    }
+    const qtyRequested = edit.qtyRequested === undefined ? item?.qtyRequested : edit.qtyRequested;
+    if (typeof qtyRequested !== "number" || !Number.isSafeInteger(qtyRequested) || qtyRequested < 1 || qtyRequested > 1_000_000_000) {
+      throw new RfqError("INVALID_INPUT", "Enter a positive whole quantity for each RFQ line.");
+    }
+
+    let sectionId = item?.sectionId ?? null;
+    if (edit.sectionName === null) sectionId = null;
+    if (typeof edit.sectionName === "string") {
+      const name = edit.sectionName.trim();
+      if (!name || name.length > 200) throw new RfqError("INVALID_INPUT", "Enter a section name of up to 200 characters.");
+      const matches = sections.filter(section => section.name.trim().toLowerCase() === name.toLowerCase());
+      if (matches.length > 1) throw new RfqError("INVALID_INPUT", `More than one section is named "${name}". Resolve it in the console.`);
+      const section = matches[0] ?? { id: ulid(), rfqId: id, name, sortOrder: nextSectionOrder++ };
+      if (!matches.length) {
+        await tx.insert(rfqSections).values(section);
+        sections.push(section);
+      }
+      sectionId = section.id;
+    }
+
+    const changes = { sectionId, variantId, description, qtyRequested, requisitionItemId,
+      sortOrder: item && item.sectionId === sectionId ? item.sortOrder : nextItemOrder++ };
+    if (item) {
+      await tx.update(rfqItems).set(changes).where(eq(rfqItems.id, item.id));
+      editedIds.add(item.id);
+      items.set(item.id, { ...item, ...changes });
+    } else {
+      const newItem = { ...changes, id: ulid(), rfqId: id };
+      await tx.insert(rfqItems).values(newItem);
+      items.set(newItem.id, { ...newItem, reorderSuggestionId: null, targetUnitCostMinor: 0, quotedUnitCostMinor: 0 });
+    }
+  }
+  for (const item of items.values()) {
+    if (!item.requisitionItemId || !checkedSources.has(item.requisitionItemId)) continue;
+    const remaining = checkedSources.get(item.requisitionItemId)! - item.qtyRequested;
+    if (remaining < 0) throw new RfqError("CONFLICT", "RFQ quantities exceed the requisition's remaining quantity.");
+    checkedSources.set(item.requisitionItemId, remaining);
+  }
+}
 
 function assertEditable(rfq: Rfq): void {
   if (rfq.status === "awarded" || rfq.status === "cancelled") {
@@ -235,13 +398,17 @@ export async function updateRfq(
     snapshotVendorName?: string | null;
     date?: string;
     dueDate?: string | null;
-    status?: typeof requestForQuotations.$inferSelect["status"];
+    status?: Status;
+    expectedStatus?: Status | null;
     memo?: string | null;
     termsAndConditions?: string | null;
   }
 ): Promise<Rfq> {
   return db.transaction(async (tx) => {
     const rfq = await lockRfqForConversion(tx, id);
+    if (patch.expectedStatus != null && patch.expectedStatus !== rfq.status) {
+      throw new RfqError("CONFLICT", `RFQ is now ${rfq.status}. Review the current RFQ before retrying.`);
+    }
     assertEditable(rfq);
 
     if ((patch.vendorId !== undefined && patch.vendorId !== rfq.vendorId) || patch.status === "awarded") {

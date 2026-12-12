@@ -56,6 +56,8 @@ bun --no-env-file launch.ts codex
 
 For OpenCode, replace `codex` with `opencode` in the launch command. For a desktop client, add `--configure-only`, open `packages/cast` as a trusted project, and make `RETALE_CAST_MODEL_KEY` and `NODE_EXTRA_CA_CERTS` available to the desktop process. Keep model keys in your workstation environment or secret manager. Cast stores a separate sign-in session for each API origin on each workstation. To revoke the current sign-in, run `bun --no-env-file index.ts logout`.
 
+When the terminal connects and the desktop reports a certificate error, check the origin and CA path visible to the process that launches Bun. Shell exports apply to that shell and its child processes. Use an absolute certificate path readable in the same environment as Bun, especially when the desktop uses WSL. Restart the desktop after changing its environment and keep certificate verification enabled. On a workstation, the CLI and desktop can reuse one login when they run as the same user with the same API origin and state directory. Sign in separately on each workstation.
+
 ## Start with the local development stack
 
 From the repository root, run `bun install --frozen-lockfile`. The commands below use the local development API at `http://127.0.0.1:13000` and the invoice model profile in `.env.retale-dev.agents`.
@@ -70,6 +72,8 @@ bun --no-env-file launch.ts codex --dev-model
 ## Work across clients and workstations
 
 - Drafts and reviews saved in Retale can be reopened on another workstation using the same API origin and an account with access. Give the client the RFQ number or the pricelist task ID. For example, “Continue RFQ-1042. The vendor says two clips are available. Review invoice.pdf against that RFQ.” Each client keeps its own conversation history.
+- Use `get_rfq` to check the current server status, brand sections, quantities and links. For a draft, pass its saved ID and edit token to `edit_rfq_draft`. A change can update header fields, append or correct lines, and place them in named sections in one save. Read the RFQ again if the token is stale or the result is uncertain. Cast leaves status changes and edits to sent or received RFQs to the console.
+- Use `find_requisitions` and `get_requisition` to verify the exact requisition line and outstanding quantity. `find_purchase_variants` can check the catalog or an exact vendor part code. The vendor-code lookup uses the existing vendor mapping permission.
 - For original document uploads, place files in `attachments/` here or set `RETALE_CAST_ATTACHMENTS_DIR` to your vendor-document folder before starting the client. Refer to files by name. This lets Retale read the original workbook cells and PDF pages even when a harness sends only an image preview. Pasted invoice text works on its own.
 - Ask for source cells, corrections or an earlier revision in chat. Cast shows the proposed changes and warnings in the conversation. Reply there to approve the exact revision. Cast returns the saved review ID or draft PO ID after approval.
 - For application changes, Cast presents the diff and dev test results in chat for your approval before deployment.

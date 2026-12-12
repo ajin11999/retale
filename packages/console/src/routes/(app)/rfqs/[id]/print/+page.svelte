@@ -49,10 +49,6 @@
         logoUrl
         updatedAt
       }
-      vendors {
-        id
-        name
-      }
       codesForVendor(vendorId: $vendorId) {
         variantId
         code
@@ -78,12 +74,6 @@
 
   const rfq = $derived($RfqDetail.data?.rfq);
   const businessSettings = $derived($RefData.data?.businessSettings);
-
-  $effect(() => {
-    if (rfq?.vendorId) {
-      RefData.fetch({ variables: { vendorId: rfq.vendorId } });
-    }
-  });
 
   const products = $derived(
     ($RefData.data?.products ?? []).filter((p: any) => p.kind !== "bundle")

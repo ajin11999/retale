@@ -48,9 +48,37 @@ export const typeDefs = /* GraphQL */ `
     sortOrder: Int!
   }
 
+  type RfqSnapshot {
+    "Token for the exact saved RFQ header, sections, lines and workflow links returned here."
+    editToken: String!
+    rfq: RequestForQuotation!
+  }
+
   extend type Query {
     rfqs(status: RfqStatus): [RequestForQuotation!]!
     rfq(id: ID!): RequestForQuotation
+    rfqSnapshot(id: ID!): RfqSnapshot
+  }
+
+  input RfqDraftLineEdit {
+    "Omit to append a new line."
+    id: ID
+    "Omit to keep the current section, pass null to ungroup, or name a section to use or append."
+    sectionName: String
+    requisitionItemId: ID
+    variantId: ID
+    description: String
+    qtyRequested: Float
+  }
+
+  input RfqDraftEdit {
+    id: ID!
+    editToken: String!
+    vendorId: ID
+    memo: String
+    dueDate: String
+    termsAndConditions: String
+    lines: [RfqDraftLineEdit!]
   }
 
   input ImportRfqItemInput {
@@ -93,9 +121,13 @@ export const typeDefs = /* GraphQL */ `
       date: String
       dueDate: String
       status: RfqStatus
+      expectedStatus: RfqStatus
       memo: String
       termsAndConditions: String
     ): RequestForQuotation!
+
+    "Apply header and line changes atomically to a current draft."
+    editRfqDraft(input: RfqDraftEdit!): RfqSnapshot!
 
     deleteRfq(id: ID!, draftOnly: Boolean = false): Boolean!
 
@@ -136,16 +168,22 @@ export const typeDefs = /* GraphQL */ `
 const iso = (v: Date | string | null | undefined): string | null =>
   v ? new Date(v).toISOString() : null;
 
-type RfqRow = Awaited<ReturnType<typeof rfqService.getRfq>>;
+type RfqRow = Awaited<ReturnType<typeof rfqService.getRfq>> &
+  Partial<Awaited<ReturnType<typeof rfqService.getRfqSnapshot>>["rfq"]>;
+
+function asGraphQLError(error: unknown): never {
+  if (error instanceof rfqService.RfqError) throw new GraphQLError(error.message, { extensions: { code: error.code } });
+  throw error;
+}
 
 export const resolvers = {
   RequestForQuotation: {
-    purchaseId: (r: RfqRow) => rfqService.findRfqPurchaseId(r.id),
-    hasInvoiceReview: async (r: RfqRow) => !!(await findRfqInvoiceReview(r.id)),
+    purchaseId: (r: RfqRow) => r.purchaseId === undefined ? rfqService.findRfqPurchaseId(r.id) : r.purchaseId,
+    hasInvoiceReview: async (r: RfqRow) => r.hasInvoiceReview ?? !!(await findRfqInvoiceReview(r.id)),
     createdAt: (r: RfqRow) => iso(r.createdAt),
     updatedAt: (r: RfqRow) => iso(r.updatedAt),
-    sections: (parent: any) => rfqService.listSections(parent.id),
-    items: (parent: any) => rfqService.listItems(parent.id),
+    sections: (r: RfqRow) => r.sections ?? rfqService.listSections(r.id),
+    items: (r: RfqRow) => r.items ?? rfqService.listItems(r.id),
   },
   RfqSection: {
     items: (parent: any) => rfqService.listSectionItems(parent.id),
@@ -162,6 +200,15 @@ export const resolvers = {
       } catch (e: any) {
         if (e.code === "RFQ_NOT_FOUND") return null;
         throw e;
+      }
+    },
+    rfqSnapshot: async (_: unknown, { id }: { id: string }, ctx: GraphQLContext) => {
+      await requirePermission(ctx, "purchase.edit");
+      try {
+        return await rfqService.getRfqSnapshot(id);
+      } catch (error) {
+        if (error instanceof rfqService.RfqError && error.code === "RFQ_NOT_FOUND") return null;
+        asGraphQLError(error);
       }
     },
   },
@@ -183,15 +230,26 @@ export const resolvers = {
     },
     updateRfq: async (_: any, args: any, ctx: GraphQLContext) => {
       await requirePermission(ctx, "purchase.edit");
-      return rfqService.updateRfq(args.id, args);
+      try {
+        return await rfqService.updateRfq(args.id, args);
+      } catch (error) {
+        asGraphQLError(error);
+      }
+    },
+    editRfqDraft: async (_: unknown, { input }: { input: Parameters<typeof rfqService.editDraft>[0] }, ctx: GraphQLContext) => {
+      await requirePermission(ctx, "purchase.edit");
+      try {
+        return await rfqService.editDraft(input);
+      } catch (error) {
+        asGraphQLError(error);
+      }
     },
     deleteRfq: async (_: unknown, { id, draftOnly }: { id: string; draftOnly?: boolean | null }, ctx: GraphQLContext) => {
       await requirePermission(ctx, "purchase.edit");
       try {
         await rfqService.deleteRfq(id, draftOnly ?? false);
       } catch (error) {
-        if (error instanceof rfqService.RfqError) throw new GraphQLError(error.message, { extensions: { code: error.code } });
-        throw error;
+        asGraphQLError(error);
       }
       return true;
     },

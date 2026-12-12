@@ -121,6 +121,7 @@
       $date: String
       $dueDate: String
       $status: RfqStatus
+      $expectedStatus: RfqStatus!
       $memo: String
       $termsAndConditions: String
     ) {
@@ -131,6 +132,7 @@
         date: $date
         dueDate: $dueDate
         status: $status
+        expectedStatus: $expectedStatus
         memo: $memo
         termsAndConditions: $termsAndConditions
       ) {
@@ -159,7 +161,7 @@
 
   const DeleteRfq = graphql(`
     mutation ConsoleDeleteRfq($id: ID!) {
-      deleteRfq(id: $id)
+      deleteRfq(id: $id, draftOnly: true)
     }
   `);
 
@@ -323,7 +325,6 @@
     adHocName: string;
     date: string;
     dueDate: string;
-    status: string;
     memo: string;
     termsAndConditions: string;
   }
@@ -333,22 +334,22 @@
     adHocName: "",
     date: "",
     dueDate: "",
-    status: "draft",
     memo: "",
     termsAndConditions: "",
   });
 
   let syncedId = $state("");
+  let syncedStatus = $state<NonNullable<typeof rfq>["status"]>("draft");
   $effect(() => {
     const r = rfq;
-    if (r && r.id !== syncedId) {
+    if (r && (r.id !== syncedId || r.status !== syncedStatus)) {
       syncedId = r.id;
+      syncedStatus = r.status;
       form = {
         vendorId: r.vendorId ?? "",
         adHocName: r.vendorId ? "" : (r.snapshotVendorName !== "Unspecified Vendor" ? r.snapshotVendorName : ""),
         date: r.date ?? "",
         dueDate: r.dueDate ?? "",
-        status: r.status,
         memo: r.memo ?? "",
         termsAndConditions: r.termsAndConditions ?? "",
       };
@@ -380,12 +381,13 @@
         snapshotVendorName: form.vendorId ? null : (form.adHocName.trim() || null),
         date: form.date,
         dueDate: form.dueDate || null,
-        status: form.status as any,
+        expectedStatus: syncedStatus,
         memo: form.memo.trim() || null,
         termsAndConditions: form.termsAndConditions.trim() || null,
       });
       if (res.errors?.length) {
         feedback = { ok: false, text: res.errors[0].message };
+        await refetch();
       } else {
         feedback = { ok: true, text: t("rfqs.headerUpdated") };
         await refetch();
@@ -528,10 +530,21 @@
     }
   }
 
-  async function setStatus(nextStatus: "draft" | "sent" | "received" | "cancelled") {
+  async function setStatus(nextStatus: "sent" | "received" | "cancelled") {
     if (!rfq) return;
-    form.status = nextStatus;
-    await saveHeader();
+    busy = true;
+    feedback = null;
+    try {
+      const res = await UpdateRfq.mutate({ id: rfq.id, status: nextStatus, expectedStatus: rfq.status });
+      feedback = res.errors?.length
+        ? { ok: false, text: res.errors[0].message }
+        : { ok: true, text: t("rfqs.headerUpdated") };
+      await refetch();
+    } catch (e) {
+      feedback = { ok: false, text: e instanceof Error ? e.message : String(e) };
+    } finally {
+      busy = false;
+    }
   }
 
   async function convertToPO() {
@@ -571,6 +584,7 @@
       const res = await DeleteRfq.mutate({ id: rfq.id });
       if (res.errors?.length) {
         feedback = { ok: false, text: res.errors[0].message };
+        await refetch();
       } else {
         await goto("/rfqs");
       }
@@ -1156,7 +1170,7 @@
           </Button>
         {/if}
 
-        {#if canEdit && rfq.status !== "awarded"}
+        {#if canEdit && rfq.status === "draft"}
           <Button
             variant="outline"
             size="sm"
@@ -1236,22 +1250,12 @@
           {/if}
         </label>
 
-        <label class="space-y-1">
+        <div class="space-y-1">
           <span class="text-xs font-semibold uppercase text-muted-foreground"
             >{t("common.status")}</span
           >
-          {#if isEditable}
-            <Select bind:value={form.status}>
-              <option value="draft">{t("rfqs.status.draft")}</option>
-              <option value="sent">{t("rfqs.status.sent")}</option>
-              <option value="received">{t("rfqs.status.received")}</option>
-              <option value="awarded">{t("rfqs.status.awarded")}</option>
-              <option value="cancelled">{t("rfqs.status.cancelled")}</option>
-            </Select>
-          {:else}
-            <p class="text-sm font-medium capitalize">{t(`rfqs.status.${rfq.status}`)}</p>
-          {/if}
-        </label>
+          <p class="text-sm font-medium capitalize">{t(`rfqs.status.${rfq.status}`)}</p>
+        </div>
       </div>
 
       <div class="grid grid-cols-2 gap-4">
