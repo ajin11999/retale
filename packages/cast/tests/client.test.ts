@@ -10,6 +10,7 @@ import { createServer } from "../index.ts";
 afterEach(() => mock.restore());
 
 test("only permit HTTPS or loopback HTTP API origins", () => {
+  expect(apiOrigin()).toBe("https://localhost:8443");
   expect(apiOrigin("https://retale.example:8443/")).toBe("https://retale.example:8443");
   expect(apiOrigin("http://[::1]:13000")).toBe("http://[::1]:13000");
   for (const bad of ["http://192.168.0.1", "file:///etc", "https://u:p@retale", "https://retale/else", "https://retale/?token=a"]) {

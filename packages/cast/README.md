@@ -23,7 +23,7 @@ Run the commands for your shell from the repository root. Use your Retale userna
 **Windows PowerShell**
 
 ```powershell
-$env:RETALE_CAST_API_URL = 'https://192.168.0.251:8443'
+# Cast defaults to https://localhost:8443; set RETALE_CAST_API_URL to override it.
 $env:NODE_EXTRA_CA_CERTS = (Resolve-Path .\retale-root.crt).Path
 $env:RETALE_CAST_MODEL_BASE_URL = Read-Host 'Model API base URL (include its API prefix, usually /v1)'
 $env:RETALE_CAST_MODEL = Read-Host 'Model ID'
@@ -39,7 +39,7 @@ bun --no-env-file launch.ts codex
 **Bash on Linux, macOS, or WSL**
 
 ```bash
-export RETALE_CAST_API_URL=https://192.168.0.251:8443
+# Cast defaults to https://localhost:8443; set RETALE_CAST_API_URL to override it.
 export NODE_EXTRA_CA_CERTS="$PWD/retale-root.crt"
 read -rp 'Model API base URL (include its API prefix, usually /v1): ' RETALE_CAST_MODEL_BASE_URL
 read -rp 'Model ID: ' RETALE_CAST_MODEL
