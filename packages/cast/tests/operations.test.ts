@@ -255,6 +255,26 @@ test("requisition detail retains section and line order and distinguishes outsta
   expect(await invoke("get_requisition", { id: "missing" }, client)).toBeNull();
 });
 
+test("invoice comparison reads the exact PO and pages its ordered lines without changing it", async () => {
+  const lines = [
+    { id: "cap-line", variantId: "cap", requisitionItemId: "req-cap", qtyOrdered: 4, qtyDelivered: 2, unitCostMinor: 220 },
+    { id: "fee-line", variantId: null, description: "Freight", qtyOrdered: 1, unitCostMinor: 75 },
+  ];
+  const header = { id: "po", rfqId: rfq.id, vendorId: "vendor", sourceDocument: "INV-12", revision: 3, hasUnsentChanges: true };
+  const client = mockClient((name, variables, operation) => {
+    expect(operation).toBe("query");
+    expect(name).toBe("CastPurchaseOrder");
+    return { purchase: variables.id === header.id ? { ...header, items: lines } : null };
+  });
+  expect(await invoke("get_purchase_order", { id: header.id, limit: 1 }, client)).toEqual({
+    ...header, items: { total: 2, offset: 0, nextOffset: 1, items: [lines[0]] },
+  });
+  expect(await invoke("get_purchase_order", { id: header.id, offset: 1 }, client)).toMatchObject({
+    items: { nextOffset: null, items: [lines[1]] },
+  });
+  expect(await invoke("get_purchase_order", { id: "missing" }, client)).toBeNull();
+});
+
 test("purchase variant lookup distinguishes catalog text from exact vendor-code evidence", async () => {
   const variant = { id: "cap-a", sku: "SKU-A", label: "Black cap", product: { name: "NGK plug cap", archivedAt: null } };
   const alternate = { ...variant, id: "cap-b", sku: "SKU-B", product: { ...variant.product, archivedAt: "2026-01-01" } };
@@ -305,6 +325,7 @@ test("lookup permission errors are reported instead of falling back to weaker ma
     expect(operation).toBe("query");
     switch (name) {
       case "CastRequisitions":
+      case "CastPurchaseOrder":
       case "CastRequisition":
         throw new Error("Missing permission: purchase.edit");
       case "CastVendorCodes":
@@ -317,6 +338,7 @@ test("lookup permission errors are reported instead of falling back to weaker ma
   });
   await expect(invoke("find_requisitions", { search: "Workshop" }, client)).rejects.toThrow("purchase.edit");
   await expect(invoke("get_requisition", { id: "req" }, client)).rejects.toThrow("purchase.edit");
+  await expect(invoke("get_purchase_order", { id: "po" }, client)).rejects.toThrow("purchase.edit");
   await expect(invoke("find_purchase_variants", { vendorId: "vendor-a", vendorCode: "NGK-02" }, client)).rejects.toThrow("vendor.variant_code.manage");
   await expect(invoke("find_purchase_variants", { search: "NGK" }, client)).rejects.toThrow("product.edit");
 });

@@ -62,12 +62,13 @@ export const tools = [
   { name: "save_rfq_draft", description: "Create one unsent, editable RFQ from reviewed lines. Use its returned number to resume from another chat. For reorder/requisition rows include sourceId. If a save outcome is uncertain, look up the draft before retrying.", inputSchema: object({ vendorId: id, memo: string(3000), lines: { ...array(rfqLine, 250), minItems: 1 } }, ["lines"]) },
   { name: "find_rfqs", description: "Find saved RFQs by number or vendor name and read their status.", inputSchema: object({ search, vendorId: id, ...paging }) },
   { name: "get_rfq", description: "Read one saved RFQ by exact number or ID, with its current status, linked lines and active guidance for its supplier. Use the returned editToken for any draft edit.", inputSchema: object({ id, rfqNumber: id, ...paging }) },
+  { name: "get_purchase_order", description: "Read the current PO by exact ID, including the purchaseId from get_rfq. Compare ordered quantities and prices with the RFQ and original invoice in chat. Follow items.nextOffset through every line and check the revision and any unsent changes.", inputSchema: object({ id, ...paging }, ["id"]) },
   { name: "edit_rfq_draft", description: "Save header and line changes together to a current draft RFQ. Get its saved ID and editToken from get_rfq first. Use a saved line ID to edit or omit it to append; use sectionName to select or append a brand section. Preserve untouched values and links. If Retale reports a conflict, reopen and review before retrying. This tool cannot set prices or status.", inputSchema: object({
     id, editToken: { type: "string", pattern: "^[a-f0-9]{64}$" },
     vendorId: nullable(id), memo: nullable(string(3000)), dueDate: nullable(string(10)), termsAndConditions: nullable(string(3000)),
     lines: array(rfqLineEdit, 250), ...paging,
   }, ["id", "editToken"]) },
-  { name: "review_invoice", description: "Legacy saved-review workflow. For Cast's in-chat invoice workflow, read the source locally instead. This tool uploads sources for Retale extraction and saves a review without creating a PO. To append, supply the current revision and append=true.", inputSchema: object({ rfqId: id, text: string(50000), files: array(pathInput, 10), format: string(100), revision: { ...revision, minimum: 1 }, append: { type: "boolean" } }, ["rfqId"]) },
+  { name: "review_invoice", description: "Legacy saved-review workflow. This tool uploads sources to Retale for extraction. For an invoice attached in chat, read it locally, reconcile every line with get_rfq and any identified PO via get_purchase_order, and report discrepancies before asking for approval. For a legacy append, supply the current revision and append=true.", inputSchema: object({ rfqId: id, text: string(50000), files: array(pathInput, 10), format: string(100), revision: { ...revision, minimum: 1 }, append: { type: "boolean" } }, ["rfqId"]) },
   { name: "get_invoice_review", description: "Legacy saved-review workflow. Read an existing saved invoice review by RFQ ID or purchase ID. Row 1 starts at offset 0.", inputSchema: { ...object({ ...invoiceTarget.properties, ...paging }), oneOf: invoiceTarget.oneOf } },
   { name: "correct_invoice_review", description: "Legacy saved-review workflow. Save corrections to an existing review revision. Supply changed fields only, with 1-based row numbers. Show the new revision before requesting approval.", inputSchema: { ...object({ ...invoiceTarget.properties, revision: savedRevision, header: invoiceHeader, rows: array(invoiceLineEdit, 500) }, ["revision"]), oneOf: invoiceTarget.oneOf } },
   { name: "approve_invoice_review", description: "Legacy saved-review workflow. Writes a draft PO or adds lines to it. Requires the owner's explicit approval in this chat of the exact saved revision. For an RFQ, pass the comparison token from the review shown. Set acknowledgeWarnings only if the owner explicitly accepts the displayed warnings.", inputSchema: { ...object({ ...invoiceTarget.properties, revision: savedRevision, comparisonToken: string(128), acknowledgeWarnings: bool }, ["revision", "acknowledgeWarnings"]), oneOf: invoiceTarget.oneOf } },
@@ -350,6 +351,15 @@ export async function callTool(name: string, args: Args, client: CastClient): Pr
       return findRequisitions(client, args);
     case "get_requisition":
       return getRequisition(client, args);
+    case "get_purchase_order": {
+      const { purchase } = await client.graphql<{ purchase: (Row & { items: Row[] }) | null }>(
+        `query CastPurchaseOrder($id:ID!) { purchase(id:$id) {
+          id rfqId vendorId snapshotVendorName date sourceDocument memo status revision lastSentAt hasUnsentChanges totalInvoiceCost
+          sections { id name sortOrder }
+          items { id sectionId requisitionItemId variantId description qtyOrdered qtyDelivered baseCostMinor discount taxPct unitCostMinor sortOrder }
+        } }`, { id: args.id });
+      return purchase && { ...purchase, items: page(purchase.items, args) };
+    }
     case "find_purchase_variants":
       return findPurchaseVariants(client, args);
     case "get_purchasing_guidance":
