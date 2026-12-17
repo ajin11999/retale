@@ -69,6 +69,8 @@ export const typeDefs = /* GraphQL */ `
     variantId: ID
     description: String
     qtyRequested: Float
+    "Omit to keep the current budget estimate (or inherit a linked requisition's estimate on a new line); pass null or 0 to clear."
+    targetUnitCostMinor: Float
   }
 
   input RfqDraftEdit {

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { db } from "../lib/db.ts";
+import { isMoney, roundMoney } from "../lib/money.ts";
 import { invoiceReviews, invoiceReviewSources } from "../db/schema/agent-workflows.ts";
 import { removeInvoiceFiles } from "./invoice-source-service.ts";
 import { documentSequences } from "../db/schema/document-sequences.ts";
@@ -48,7 +49,10 @@ type DraftLineEdit = {
   variantId?: string | null;
   description?: string | null;
   qtyRequested?: number | null;
+  targetUnitCostMinor?: number | null;
 };
+
+const MAX_TARGET_UNIT_COST = 1_000_000_000_000;
 
 type DraftEdit = {
   id: string;
@@ -148,6 +152,7 @@ async function editDraftLines(id: string, edits: DraftLineEdit[], rfq: { items: 
 
     let variantId = edit.variantId === undefined ? item?.variantId ?? null : edit.variantId;
     const requisitionItemId = edit.requisitionItemId === undefined ? item?.requisitionItemId ?? null : edit.requisitionItemId;
+    let requisitionEstimate: number | undefined;
     if (requisitionItemId && (!item || edit.requisitionItemId !== undefined || edit.variantId !== undefined || edit.qtyRequested !== undefined)) {
       const [source] = await tx.select({ item: purchaseRequisitionItems, status: purchaseRequisitions.status })
         .from(purchaseRequisitionItems)
@@ -163,6 +168,7 @@ async function editDraftLines(id: string, edits: DraftLineEdit[], rfq: { items: 
         throw new RfqError("INVALID_INPUT", "The RFQ variant must match the linked requisition line.");
       }
       checkedSources.set(requisitionItemId, source.item.qtyRequested - source.item.qtyOrdered);
+      requisitionEstimate = source.item.estimatedUnitCostMinor;
     }
     if (item?.reorderSuggestionId && variantId !== item.variantId) {
       throw new RfqError("INVALID_INPUT", "Keep the variant on a line linked to a reorder suggestion.");
@@ -174,6 +180,17 @@ async function editDraftLines(id: string, edits: DraftLineEdit[], rfq: { items: 
     const qtyRequested = edit.qtyRequested === undefined ? item?.qtyRequested : edit.qtyRequested;
     if (typeof qtyRequested !== "number" || !Number.isSafeInteger(qtyRequested) || qtyRequested < 1 || qtyRequested > 1_000_000_000) {
       throw new RfqError("INVALID_INPUT", "Enter a positive whole quantity for each RFQ line.");
+    }
+    let targetUnitCostMinor: number;
+    if (edit.targetUnitCostMinor === undefined) {
+      targetUnitCostMinor = item ? item.targetUnitCostMinor : (requisitionEstimate ?? 0);
+    } else if (edit.targetUnitCostMinor === null) {
+      targetUnitCostMinor = 0;
+    } else {
+      if (!isMoney(edit.targetUnitCostMinor) || edit.targetUnitCostMinor < 0 || edit.targetUnitCostMinor > MAX_TARGET_UNIT_COST) {
+        throw new RfqError("INVALID_INPUT", "Enter a non-negative target unit cost with at most 2 decimals.");
+      }
+      targetUnitCostMinor = roundMoney(edit.targetUnitCostMinor) || 0;
     }
 
     let sectionId = item?.sectionId ?? null;
@@ -191,7 +208,7 @@ async function editDraftLines(id: string, edits: DraftLineEdit[], rfq: { items: 
       sectionId = section.id;
     }
 
-    const changes = { sectionId, variantId, description, qtyRequested, requisitionItemId,
+    const changes = { sectionId, variantId, description, qtyRequested, requisitionItemId, targetUnitCostMinor,
       sortOrder: item && item.sectionId === sectionId ? item.sortOrder : nextItemOrder++ };
     if (item) {
       await tx.update(rfqItems).set(changes).where(eq(rfqItems.id, item.id));
@@ -200,7 +217,7 @@ async function editDraftLines(id: string, edits: DraftLineEdit[], rfq: { items: 
     } else {
       const newItem = { ...changes, id: ulid(), rfqId: id };
       await tx.insert(rfqItems).values(newItem);
-      items.set(newItem.id, { ...newItem, reorderSuggestionId: null, targetUnitCostMinor: 0, quotedUnitCostMinor: 0 });
+      items.set(newItem.id, { ...newItem, reorderSuggestionId: null, quotedUnitCostMinor: 0 });
     }
   }
   for (const item of items.values()) {

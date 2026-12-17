@@ -19,11 +19,15 @@ import { db } from "../lib/db.ts";
 import { schema } from "./index.ts";
 import { createCustomer } from "../services/customer-service.ts";
 import { createCustomerSale } from "../services/order-service.ts";
+import { createCatalogItem } from "../services/vendor-catalog-service.ts";
+import { createVendor } from "../services/vendor-service.ts";
 
 /** Truncate the tables these tests write to. */
 async function wipe(): Promise<void> {
   await db.execute(sql`SET FOREIGN_KEY_CHECKS = 0`);
   for (const t of [
+    "rfq_items", "rfq_sections", "request_for_quotations",
+    "vendor_catalog_prices", "vendor_catalog_items",
     "vendor_ledger", "vendor_aliases", "vendors", "user_roles", "role_permissions", "roles",
     "user_two_factor", "users",
     "order_payments", "order_items", "orders",
@@ -32,6 +36,7 @@ async function wipe(): Promise<void> {
     await db.execute(sql.raw(`DELETE FROM \`${t}\``));
   }
   await db.execute(sql`SET FOREIGN_KEY_CHECKS = 1`);
+  await db.execute(sql`DELETE FROM document_sequences WHERE prefix LIKE 'RFQ-%'`);
 }
 
 beforeEach(wipe);
@@ -209,5 +214,79 @@ describe("Customer.orders", () => {
       { id: c.id },
     );
     expect(errorCode(result)).toBe("FORBIDDEN");
+  });
+});
+
+describe("RFQ draft targetUnitCostMinor and vendor catalog reads", () => {
+  async function viewerWith(permissionKeys: string[]): Promise<AccessTokenClaims> {
+    const userId = await seedUser();
+    if (!permissionKeys.length) return { userId, isRoot: false, roleIds: [] };
+    const roleId = ulid();
+    await db.insert(roles).values({ id: roleId, name: `r_${roleId}` });
+    await db.insert(rolePermissions).values(permissionKeys.map((permissionKey) => ({ roleId, permissionKey })));
+    await db.insert(userRoles).values({ userId, roleId });
+    return { userId, isRoot: false, roleIds: [roleId] };
+  }
+
+  test("saveAiRfq and editRfqDraft accept targetUnitCostMinor while keeping quotedUnitCostMinor blocked", async () => {
+    const viewer = await viewerWith(["purchase.create", "purchase.edit"]);
+    const vendor = await createVendor({ name: "Catalog Vendor", createdByUserId: viewer.userId });
+
+    const created = await run(
+      `mutation Save($input: AiRfqSaveInput!) {
+        saveAiRfq(input: $input) { id items { id description targetUnitCostMinor quotedUnitCostMinor } }
+      }`,
+      viewer,
+      { input: { vendorId: vendor.id, lines: [{ sourceKind: "notes", description: "Oil Seal", quantity: 3, targetUnitCostMinor: 12500 }] } },
+    );
+    expect(created.errors).toBeUndefined();
+    const rfq = (created.data as { saveAiRfq: { id: string; items: { id: string; targetUnitCostMinor: number; quotedUnitCostMinor: number }[] } }).saveAiRfq;
+    expect(rfq.items[0]).toMatchObject({ targetUnitCostMinor: 12500, quotedUnitCostMinor: 0 });
+
+    const snap = await run(`query Snap($id: ID!) { rfqSnapshot(id: $id) { editToken } }`, viewer, { id: rfq.id });
+    const editToken = (snap.data as { rfqSnapshot: { editToken: string } }).rfqSnapshot.editToken;
+
+    const updated = await run(
+      `mutation Edit($input: RfqDraftEdit!) {
+        editRfqDraft(input: $input) {
+          editToken
+          rfq { items { id description targetUnitCostMinor quotedUnitCostMinor } }
+        }
+      }`,
+      viewer,
+      { input: { id: rfq.id, editToken, lines: [{ id: rfq.items[0]!.id, targetUnitCostMinor: 13000.5 }] } },
+    );
+    expect(updated.errors).toBeUndefined();
+    expect((updated.data as { editRfqDraft: { rfq: { items: { targetUnitCostMinor: number; quotedUnitCostMinor: number }[] } } }).editRfqDraft.rfq.items[0])
+      .toMatchObject({ targetUnitCostMinor: 13000.5, quotedUnitCostMinor: 0 });
+
+    // GraphQL schema rejects quotedUnitCostMinor on RfqDraftLineEdit.
+    const blocked = await run(
+      `mutation Blocked($id: ID!, $token: String!, $lineId: ID!) {
+        editRfqDraft(input: { id: $id, editToken: $token, lines: [{ id: $lineId, quotedUnitCostMinor: 999 }] }) { editToken }
+      }`,
+      viewer,
+      { id: rfq.id, token: editToken, lineId: rfq.items[0]!.id },
+    );
+    expect(blocked.errors?.[0]?.message).toMatch(/quotedUnitCostMinor/);
+  });
+
+  test("catalogItems allows purchasing readers as well as vendor.catalog.manage and rejects unpermitted viewers", async () => {
+    const ownerId = await seedEnrolledUser();
+    const vendor = await createVendor({ name: "Pricelist Vendor", createdByUserId: ownerId });
+    await createCatalogItem({ vendorId: vendor.id, vendorCode: "PL-1", name: "Drive Chain", priceMinor: 75000 }, ownerId);
+
+    const query = `query Items($vendorId: ID!) { catalogItems(vendorId: $vendorId) { vendorCode name priceMinor } }`;
+    for (const perm of ["vendor.catalog.manage", "purchase.edit", "purchase.create"]) {
+      const viewer = await viewerWith([perm]);
+      const result = await run(query, viewer, { vendorId: vendor.id });
+      expect(result.errors).toBeUndefined();
+      expect((result.data as { catalogItems: unknown[] }).catalogItems).toEqual([
+        { vendorCode: "PL-1", name: "Drive Chain", priceMinor: 75000 },
+      ]);
+    }
+
+    const denied = await run(query, await viewerWith(["order.create_pos"]), { vendorId: vendor.id });
+    expect(errorCode(denied)).toBe("FORBIDDEN");
   });
 });

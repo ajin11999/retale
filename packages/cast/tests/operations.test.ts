@@ -103,14 +103,20 @@ test("Retale queries and mutations use the API's schema and keep saved records p
 });
 
 test("uses the exact snapshot token for draft edits and returns the saved sections and provenance", async () => {
-  const line = { id: "line-a", sectionId: "section-a", requisitionItemId: "req-item-a", variantId: "variant-a", qtyRequested: 4 };
+  const line = { id: "line-a", sectionId: "section-a", requisitionItemId: "req-item-a", variantId: "variant-a", qtyRequested: 4, targetUnitCostMinor: 24.21 };
   const savedRfq = { ...rfq, status: "draft", sections: [{ id: "section-a", name: "Brand" }], items: [line] };
   const nextToken = "b".repeat(64);
-  const changes = { id: rfq.id, editToken, lines: [{ id: line.id, sectionName: "Brand", qtyRequested: 4 }] };
+  const changes = { id: rfq.id, editToken, lines: [{ id: line.id, sectionName: "Brand", qtyRequested: 4, targetUnitCostMinor: 24.21 }] };
+  const clearEstimate = { id: rfq.id, editToken, lines: [{ id: line.id, targetUnitCostMinor: null }] };
   const client = mockClient((name, variables) => {
     if (name === "CastRfq") return { rfqSnapshot: { editToken, rfq: savedRfq } };
     if (name === "CastPurchasingGuidance") return { purchasingGuidanceForVariants: [] };
     expect(name).toBe("CastEditRfq");
+    const input = variables.input as { lines?: Array<{ targetUnitCostMinor?: number | null }> };
+    if (input.lines?.[0]?.targetUnitCostMinor === null) {
+      expect(variables).toEqual({ input: clearEstimate });
+      return { editRfqDraft: { editToken: nextToken, rfq: { ...savedRfq, items: [{ ...line, targetUnitCostMinor: 0 }] } } };
+    }
     expect(variables).toEqual({ input: changes });
     return { editRfqDraft: { editToken: nextToken, rfq: savedRfq } };
   });
@@ -118,10 +124,77 @@ test("uses the exact snapshot token for draft edits and returns the saved sectio
   expect(await invoke("edit_rfq_draft", { ...changes, limit: 1 }, client)).toMatchObject({
     status: "draft", editToken: nextToken, sections: savedRfq.sections, items: { total: 1, items: [line] },
   });
+  expect(await invoke("edit_rfq_draft", clearEstimate, client)).toMatchObject({
+    items: { items: [{ id: line.id, targetUnitCostMinor: 0 }] },
+  });
   await expect(invoke("edit_rfq_draft", { ...changes, status: "sent" }, client)).rejects.toThrow();
   await expect(invoke("edit_rfq_draft", {
     ...changes, lines: [{ id: line.id, quotedUnitCostMinor: 100 }],
   }, client)).rejects.toThrow();
+  await expect(invoke("edit_rfq_draft", {
+    ...changes, lines: [{ id: line.id, targetUnitCostMinor: -1 }],
+  }, client)).rejects.toThrow("Invalid input");
+});
+
+test("save_rfq_draft passes optional targetUnitCostMinor and rejects negative or quoted prices", async () => {
+  const savedInputs: unknown[] = [];
+  const client = mockClient((name, variables) => {
+    expect(name).toBe("CastSave");
+    savedInputs.push(variables.input);
+    return { saveAiRfq: rfq };
+  });
+  await invoke("save_rfq_draft", {
+    vendorId: "vendor-a",
+    lines: [
+      { sourceKind: "notes", description: "Clip", quantity: 2, targetUnitCostMinor: 15000 },
+      { sourceKind: "notes", description: "Unpriced bolt", quantity: 5, targetUnitCostMinor: null },
+      { sourceKind: "requisition", sourceId: "req-1", description: "Chain", quantity: 1, targetUnitCostMinor: 0 },
+    ],
+  }, client);
+  expect(savedInputs).toEqual([{
+    vendorId: "vendor-a",
+    lines: [
+      { sourceKind: "notes", description: "Clip", quantity: 2, targetUnitCostMinor: 15000 },
+      { sourceKind: "notes", description: "Unpriced bolt", quantity: 5, targetUnitCostMinor: null },
+      { sourceKind: "requisition", sourceId: "req-1", description: "Chain", quantity: 1, targetUnitCostMinor: 0 },
+    ],
+  }]);
+  await expect(invoke("save_rfq_draft", {
+    lines: [{ sourceKind: "notes", description: "Clip", quantity: 2, targetUnitCostMinor: -0.01 }],
+  }, client)).rejects.toThrow("Invalid input");
+  await expect(invoke("save_rfq_draft", {
+    lines: [{ sourceKind: "notes", description: "Clip", quantity: 2, quotedUnitCostMinor: 15000 }],
+  }, client)).rejects.toThrow("Invalid input");
+});
+
+test("vendor catalog lookup queries applied pricelist items and filters by code, variant, and paging", async () => {
+  const catalogRows = [
+    { id: "cat-1", vendorId: "vendor-a", vendorCode: "NGK-02", name: "NGK Spark Plug Cap", unitText: "pcs", priceMinor: 24500, isActive: true, mappedVariantId: "cap-a", isStale: false },
+    { id: "cat-2", vendorId: "vendor-a", vendorCode: "NGK-020", name: "NGK Spark Plug Boot", unitText: "pcs", priceMinor: 19000, isActive: true, mappedVariantId: "cap-b", isStale: true },
+    { id: "cat-3", vendorId: "vendor-a", vendorCode: "", name: "Unmapped Seal", unitText: "dus", priceMinor: 120000, isActive: true, mappedVariantId: null, isStale: false },
+  ];
+  const queries: Array<Record<string, unknown>> = [];
+  const client = mockClient((name, variables, operation) => {
+    expect(operation).toBe("query");
+    expect(name).toBe("CastVendorCatalogItems");
+    queries.push(variables);
+    return { catalogItems: catalogRows };
+  });
+  expect(await invoke("find_vendor_catalog_items", { vendorId: "vendor-a", limit: 2 }, client)).toEqual({
+    total: 3, offset: 0, nextOffset: 2, items: catalogRows.slice(0, 2),
+  });
+  expect(await invoke("find_vendor_catalog_items", { vendorId: "vendor-a", vendorCode: " ngk-02 " }, client)).toEqual({
+    total: 1, offset: 0, nextOffset: null, items: [catalogRows[0]],
+  });
+  expect(await invoke("find_vendor_catalog_items", { vendorId: "vendor-a", variantId: "cap-b", search: "NGK", includeArchived: true }, client)).toEqual({
+    total: 1, offset: 0, nextOffset: null, items: [catalogRows[1]],
+  });
+  expect(queries).toEqual([
+    { vendorId: "vendor-a", search: null, includeArchived: false },
+    { vendorId: "vendor-a", search: null, includeArchived: false },
+    { vendorId: "vendor-a", search: "NGK", includeArchived: true },
+  ]);
+  await expect(invoke("find_vendor_catalog_items", { vendorId: "vendor-a", vendorCode: "   " }, client)).rejects.toThrow("vendor part number");
 });
 
 test("uploads original staged bytes for workbook and multiple invoice files with vendor text", async () => {
@@ -332,6 +405,8 @@ test("lookup permission errors are reported instead of falling back to weaker ma
         throw new Error("Missing permission: vendor.variant_code.manage");
       case "CastSearchVariants":
         throw new Error("Missing permission: product.edit");
+      case "CastVendorCatalogItems":
+        throw new Error("Missing permission: vendor.catalog.manage");
       default:
         throw new Error(`Unexpected query: ${name}`);
     }
@@ -341,4 +416,5 @@ test("lookup permission errors are reported instead of falling back to weaker ma
   await expect(invoke("get_purchase_order", { id: "po" }, client)).rejects.toThrow("purchase.edit");
   await expect(invoke("find_purchase_variants", { vendorId: "vendor-a", vendorCode: "NGK-02" }, client)).rejects.toThrow("vendor.variant_code.manage");
   await expect(invoke("find_purchase_variants", { search: "NGK" }, client)).rejects.toThrow("product.edit");
+  await expect(invoke("find_vendor_catalog_items", { vendorId: "vendor-a" }, client)).rejects.toThrow("vendor.catalog.manage");
 });

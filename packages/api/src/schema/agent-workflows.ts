@@ -140,6 +140,8 @@ export const typeDefs = /* GraphQL */ `
     sourceId: ID
     description: String!
     quantity: Float
+    "Optional budget estimate unit cost. Omit or pass null to keep a requisition line's estimate or 0."
+    targetUnitCostMinor: Float
   }
   input AiRfqSaveInput { vendorId: ID, memo: String, lines: [AiRfqSaveLine!]! }
   extend type Query {

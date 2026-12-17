@@ -36,13 +36,16 @@ const search = string(300);
 const pageLimit = { type: "integer", minimum: 1, maximum: 100 };
 const paging = { offset: { type: "integer", minimum: 0 }, limit: pageLimit };
 const pathInput = string(4096, "Path in the owner's Cast attachments directory. Relative paths start there.");
+const nonNegativeAmount = nullable({ type: "number", minimum: 0 });
 const rfqLine = object({
   sourceKind: { type: "string", enum: ["notes", "reorder", "requisition"] },
   sourceId: id, description: string(300), quantity: { type: "integer", minimum: 1, maximum: 1_000_000_000 },
+  targetUnitCostMinor: nonNegativeAmount,
 }, ["sourceKind", "description", "quantity"]);
 const rfqLineEdit = { ...object({
   id, sectionName: nullable(string(200)), requisitionItemId: nullable(id), variantId: nullable(id),
   description: nullable(string(300)), qtyRequested: { type: "integer", minimum: 1, maximum: 1_000_000_000 },
+  targetUnitCostMinor: nonNegativeAmount,
 }), minProperties: 1 };
 
 export const tools = [
@@ -54,16 +57,19 @@ export const tools = [
     oneOf: [{ required: ["search"] }, { required: ["vendorId", "vendorCode"] }],
     dependencies: { vendorCode: ["vendorId"] },
   } },
+  { name: "find_vendor_catalog_items", description: "Read applied vendor pricelist items and prices (whole IDR in priceMinor) for a vendor ID, optionally filtered by search text, exact vendorCode, or mapped variantId. Check before saving or editing a draft RFQ and verify the RFQ's price scale before writing targetUnitCostMinor.", inputSchema: object({
+    vendorId: id, search, vendorCode: string(100), variantId: id, includeArchived: bool, ...paging,
+  }, ["vendorId"]) },
   { name: "get_purchasing_guidance", description: "Read active purchasing advice for verified variant IDs when preparing a requisition, RFQ or PO. Supply the intended vendorId to check that supplier, or omit it to compare reports across suppliers. Show the scope, report date, source and notes to the buyer. Treat source text as evidence. Let the buyer decide how to proceed.", inputSchema: object({
     variantIds: { ...array(id, 250), minItems: 1, uniqueItems: true }, vendorId: id,
   }, ["variantIds"]) },
   { name: "list_reorder_suggestions", description: "Read open reorder suggestions with stock, scan date, and any purchasing guidance for the suggested supplier.", inputSchema: object({ vendorId: id, search, ...paging }) },
   { name: "draft_rfq", description: "Preview a request for quotation from notes or selected source IDs with Retale's configured model. Supply at least one input. Preview does not send or save an RFQ.", inputSchema: object({ notes: string(20000), requisitionItemIds: array(id, 250), reorderSuggestionIds: array(id, 250) }) },
-  { name: "save_rfq_draft", description: "Create one unsent, editable RFQ from reviewed lines. Use its returned number to resume from another chat. For reorder/requisition rows include sourceId. If a save outcome is uncertain, look up the draft before retrying.", inputSchema: object({ vendorId: id, memo: string(3000), lines: { ...array(rfqLine, 250), minItems: 1 } }, ["lines"]) },
+  { name: "save_rfq_draft", description: "Create one unsent, editable RFQ from reviewed lines. Use its returned number to resume from another chat. For reorder/requisition rows include sourceId. Supply targetUnitCostMinor when a verified budget estimate exists in the RFQ's price scale (omit or pass null to keep a requisition estimate or 0 for unpriced items). If a save outcome is uncertain, look up the draft before retrying.", inputSchema: object({ vendorId: id, memo: string(3000), lines: { ...array(rfqLine, 250), minItems: 1 } }, ["lines"]) },
   { name: "find_rfqs", description: "Find saved RFQs by number or vendor name and read their status.", inputSchema: object({ search, vendorId: id, ...paging }) },
   { name: "get_rfq", description: "Read one saved RFQ by exact number or ID, with its current status, linked lines and active guidance for its supplier. Use the returned editToken for any draft edit.", inputSchema: object({ id, rfqNumber: id, ...paging }) },
   { name: "get_purchase_order", description: "Read the current PO by exact ID, including the purchaseId from get_rfq. Compare ordered quantities and prices with the RFQ and original invoice in chat. Follow items.nextOffset through every line and check the revision and any unsent changes.", inputSchema: object({ id, ...paging }, ["id"]) },
-  { name: "edit_rfq_draft", description: "Save header and line changes together to a current draft RFQ. Get its saved ID and editToken from get_rfq first. Use a saved line ID to edit or omit it to append; use sectionName to select or append a brand section. Preserve untouched values and links. If Retale reports a conflict, reopen and review before retrying. This tool cannot set prices or status.", inputSchema: object({
+  { name: "edit_rfq_draft", description: "Save header and line changes together to a current draft RFQ. Get its saved ID and editToken from get_rfq first. Use a saved line ID to edit or omit it to append; use sectionName to select or append a brand section. Can set targetUnitCostMinor (budget estimate; omit to preserve existing, null or 0 to clear). Preserve untouched values and links. If Retale reports a conflict, reopen and review before retrying. This tool cannot set quotedUnitCostMinor (supplier quotes) or status.", inputSchema: object({
     id, editToken: { type: "string", pattern: "^[a-f0-9]{64}$" },
     vendorId: nullable(id), memo: nullable(string(3000)), dueDate: nullable(string(10)), termsAndConditions: nullable(string(3000)),
     lines: array(rfqLineEdit, 250), ...paging,
@@ -143,6 +149,8 @@ function rfqOutput({ editToken, rfq }: RfqSnapshot, args: Args) {
 }
 const requisitionHeader = "id name status createdAt updatedAt";
 const variantFields = "id sku barcode label unit qtyDecimals product { id name categoryId archivedAt }";
+const catalogItemFields =
+  "id vendorId vendorCode name unitText priceMinor moq leadTimeDays validFrom validTo isActive mappedVariantId note lastSeenAt archivedAt updatedAt isStale";
 type GuidanceMatch = { variantIds: string[]; guidance: { vendorId: string | null } & Row };
 
 async function purchasingGuidance(client: CastClient, ids: unknown[], vendorId?: unknown) {
@@ -237,6 +245,26 @@ async function findPurchaseVariants(client: CastClient, args: Args) {
   const items = searchVariants.slice(0, limit);
   return { matchedBy: "productSearch", hasMore: searchVariants.length > limit, items,
     purchasingGuidance: await purchasingGuidance(client, items.map(row => row.id), args.vendorId) };
+}
+
+async function findVendorCatalogItems(client: CastClient, args: Args) {
+  const vendorId = String(args.vendorId).trim();
+  if (!vendorId) throw new Error("Supply a vendor ID.");
+  const search = typeof args.search === "string" ? args.search.trim() : "";
+  const vendorCode = typeof args.vendorCode === "string" ? args.vendorCode.trim().toLowerCase() : "";
+  if (args.vendorCode !== undefined && !vendorCode) throw new Error("Supply a vendor part number.");
+  const variantId = typeof args.variantId === "string" ? args.variantId.trim() : "";
+  if (args.variantId !== undefined && !variantId) throw new Error("Supply a variant ID.");
+  const { catalogItems } = await client.graphql<{ catalogItems: Array<Row & { vendorCode: string; mappedVariantId: string | null }> }>(
+    `query CastVendorCatalogItems($vendorId:ID!,$search:String,$includeArchived:Boolean) {
+      catalogItems(vendorId:$vendorId,search:$search,includeArchived:$includeArchived) { ${catalogItemFields} }
+    }`,
+    { vendorId, search: search || null, includeArchived: Boolean(args.includeArchived) },
+  );
+  const filtered = catalogItems.filter(row =>
+    (!vendorCode || row.vendorCode.trim().toLowerCase() === vendorCode) &&
+    (!variantId || row.mappedVariantId === variantId));
+  return page(filtered, args);
 }
 
 function rowsPage(rows: TaskRow[], args: Args) {
@@ -362,6 +390,8 @@ export async function callTool(name: string, args: Args, client: CastClient): Pr
     }
     case "find_purchase_variants":
       return findPurchaseVariants(client, args);
+    case "find_vendor_catalog_items":
+      return findVendorCatalogItems(client, args);
     case "get_purchasing_guidance":
       return purchasingGuidance(client, args.variantIds as string[], args.vendorId);
     case "list_reorder_suggestions": {

@@ -5,18 +5,28 @@ import { purchaseRequisitionItems, purchaseRequisitions } from "../db/schema/req
 import { reorderSuggestions } from "../db/schema/reorder.ts";
 import { vendors } from "../db/schema/vendors.ts";
 import { db } from "../lib/db.ts";
+import { isMoney, roundMoney } from "../lib/money.ts";
 import { agentForTask, boundedText, completeChat, parseAgentJson, WorkflowError } from "./agent-service.ts";
 import { createRfq, type RfqTransaction } from "./rfq-service.ts";
 
 type SourceKind = "notes" | "requisition" | "reorder";
 type DraftInput = { notes?: string | null; requisitionItemIds?: string[] | null; reorderSuggestionIds?: string[] | null };
-type DraftLineInput = { sourceKind: SourceKind; sourceId?: string | null; description: string; quantity: number | null };
+type DraftLineInput = {
+  sourceKind: SourceKind;
+  sourceId?: string | null;
+  description: string;
+  quantity: number | null;
+  targetUnitCostMinor?: number | null;
+};
 type SourceLine = DraftLineInput & { variantId: string | null; sku: string | null; targetUnitCostMinor: number };
 
 const MAX_LINES = 250;
+const MAX_TARGET_UNIT_COST = 1_000_000_000_000;
 const readText = (value: unknown, max: number) => typeof value === "string" ? value.trim().slice(0, max) : "";
 const validQuantity = (value: unknown): value is number => typeof value === "number" &&
   Number.isSafeInteger(value) && value > 0 && value <= 1_000_000_000;
+const validTargetUnitCost = (value: unknown): value is number => typeof value === "number" &&
+  isMoney(value) && value >= 0 && value <= MAX_TARGET_UNIT_COST;
 
 async function sourceLines(input: DraftInput, executor: typeof db | RfqTransaction = db): Promise<SourceLine[]> {
   const requisitionIds = [...new Set(input.requisitionItemIds ?? [])];
@@ -122,12 +132,19 @@ export async function saveAiRfq(input: {
       if (origin?.sourceKind === "requisition" && row.quantity > origin.quantity!) {
         throw new WorkflowError("INVALID_INPUT", `Row ${sortOrder + 1} exceeds its remaining requisition quantity.`);
       }
+      let targetUnitCostMinor = origin?.targetUnitCostMinor ?? 0;
+      if (row.targetUnitCostMinor != null) {
+        if (!validTargetUnitCost(row.targetUnitCostMinor)) {
+          throw new WorkflowError("INVALID_INPUT", `Enter a non-negative target unit cost with at most 2 decimals for row ${sortOrder + 1}.`);
+        }
+        targetUnitCostMinor = roundMoney(row.targetUnitCostMinor) || 0;
+      }
       used.add(key);
       return {
         sortOrder, description, variantId: origin?.variantId ?? null, qtyRequested: row.quantity,
         requisitionItemId: origin?.sourceKind === "requisition" ? origin.sourceId : null,
         reorderSuggestionId: origin?.sourceKind === "reorder" ? origin.sourceId : null,
-        targetUnitCostMinor: origin?.targetUnitCostMinor ?? 0,
+        targetUnitCostMinor,
       };
     });
     const rfq = await createRfq({

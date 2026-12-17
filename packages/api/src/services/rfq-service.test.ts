@@ -5,8 +5,11 @@ import { ulid } from "ulid";
 import { db } from "../lib/db.ts";
 import { users } from "../db/schema/auth.ts";
 import { documentSequences } from "../db/schema/document-sequences.ts";
+import { products, productVariants } from "../db/schema/products.ts";
+import { reorderSuggestions } from "../db/schema/reorder.ts";
 import { requestForQuotations } from "../db/schema/rfqs.ts";
 import { vendors } from "../db/schema/vendors.ts";
+import * as aiRfqs from "./ai-rfq-service.ts";
 import * as reqService from "./requisition-service.ts";
 import * as rfqService from "./rfq-service.ts";
 
@@ -21,6 +24,9 @@ async function wipe(): Promise<void> {
     "purchase_requisition_items",
     "purchase_requisition_sections",
     "purchase_requisitions",
+    "reorder_suggestions",
+    "product_variants",
+    "products",
     "vendors",
     "users",
   ]) {
@@ -379,5 +385,137 @@ describe("RFQ & PR Procurement Sandbox Workflow", () => {
     expect(item1Po?.sectionId).not.toBeNull();
     expect(item2Po?.sectionId).not.toBeNull();
     expect(item3Po?.sectionId).toBeNull();
+  });
+});
+
+describe("Draft RFQ targetUnitCostMinor estimates", () => {
+  test("editDraft preserves existing targetUnitCostMinor when omitted, updates when supplied, clears on null, and rejects invalid costs", async () => {
+    const userId = await seedUser();
+    const vendorId = await seedVendor();
+    const pr = await reqService.createRequisition({ name: "Estimate PR", createdByUserId: userId });
+    const prItem = await reqService.createItem({
+      requisitionId: pr.id,
+      description: "Spark Plug Cap",
+      qtyRequested: 10,
+      estimatedUnitCostMinor: 24.5,
+    });
+
+    const rfq = await rfqService.createRfq({ date: "2026-12-17", vendorId, createdByUserId: userId });
+    const existing = await rfqService.createItem({
+      rfqId: rfq.id,
+      description: "Gear Oil",
+      qtyRequested: 2,
+      targetUnitCostMinor: 15000,
+      quotedUnitCostMinor: 14500,
+    });
+
+    const snap0 = await rfqService.getRfqSnapshot(rfq.id);
+
+    // 1. Omitting targetUnitCostMinor preserves existing 15000 (and leaves quotedUnitCostMinor untouched);
+    //    appending a requisition line without targetUnitCostMinor inherits PR estimate (24.5);
+    //    appending a free-text line with explicit targetUnitCostMinor stores 24.21.
+    const snap1 = await rfqService.editDraft({
+      id: rfq.id,
+      editToken: snap0.editToken,
+      lines: [
+        { id: existing.id, qtyRequested: 4 },
+        { requisitionItemId: prItem.id, description: "Spark Plug Cap", qtyRequested: 3 },
+        { description: "Drive Chain", qtyRequested: 2, targetUnitCostMinor: 24.21 },
+      ],
+    });
+    expect(snap1.rfq.items.map((i) => [i.description, i.targetUnitCostMinor, i.quotedUnitCostMinor])).toEqual([
+      ["Gear Oil", 15000, 14500],
+      ["Spark Plug Cap", 24.5, 0],
+      ["Drive Chain", 24.21, 0],
+    ]);
+
+    // 2. Updating targetUnitCostMinor updates the value, passing null clears to 0, and passing 0 sets 0.
+    const [line0, line1, line2] = snap1.rfq.items;
+    const snap2 = await rfqService.editDraft({
+      id: rfq.id,
+      editToken: snap1.editToken,
+      lines: [
+        { id: line0!.id, targetUnitCostMinor: 16250.5 },
+        { id: line1!.id, targetUnitCostMinor: null },
+        { id: line2!.id, targetUnitCostMinor: 0 },
+      ],
+    });
+    expect(snap2.rfq.items.map((i) => [i.targetUnitCostMinor, i.quotedUnitCostMinor])).toEqual([
+      [16250.5, 14500],
+      [0, 0],
+      [0, 0],
+    ]);
+
+    // 3. Rejects negative values and >2 decimals atomically without changing stored lines.
+    await expect(rfqService.editDraft({
+      id: rfq.id,
+      editToken: snap2.editToken,
+      lines: [
+        { id: line0!.id, qtyRequested: 9 },
+        { id: line1!.id, targetUnitCostMinor: -1 },
+      ],
+    })).rejects.toThrow("non-negative target unit cost");
+    await expect(rfqService.editDraft({
+      id: rfq.id,
+      editToken: snap2.editToken,
+      lines: [{ id: line1!.id, targetUnitCostMinor: 12.345 }],
+    })).rejects.toThrow("non-negative target unit cost");
+
+    const afterRejected = await rfqService.getRfqSnapshot(rfq.id);
+    expect(afterRejected.editToken).toBe(snap2.editToken);
+    expect(afterRejected.rfq.items[0]!.qtyRequested).toBe(4);
+  });
+
+  test("saveAiRfq saves explicit targetUnitCostMinor across notes, reorder, and requisition lines with validation", async () => {
+    const userId = await seedUser();
+    const vendorId = await seedVendor();
+    const productId = ulid();
+    const variantId = ulid();
+    await db.insert(products).values({ id: productId, name: "Brake Pad", priceMode: "tax_inclusive" });
+    await db.insert(productVariants).values({ id: variantId, productId, sku: "BP-01", priceMinor: 50000 });
+    const [reorder] = await db.insert(reorderSuggestions).values({
+      vendorId, variantId, currentStock: 0, reorderPoint: 2, suggestedQty: 4,
+    }).$returningId();
+
+    const pr = await reqService.createRequisition({ name: "AI Save PR", createdByUserId: userId });
+    const prKeep = await reqService.createItem({
+      requisitionId: pr.id, description: "Keep PR Estimate", qtyRequested: 5, estimatedUnitCostMinor: 8500,
+    });
+    const prOverride = await reqService.createItem({
+      requisitionId: pr.id, description: "Override PR Estimate", qtyRequested: 5, estimatedUnitCostMinor: 8500,
+    });
+
+    const rfq = await aiRfqs.saveAiRfq({
+      vendorId,
+      userId,
+      memo: "Budgeted draft",
+      lines: [
+        { sourceKind: "notes", description: "Priced Note", quantity: 2, targetUnitCostMinor: 12500.5 },
+        { sourceKind: "notes", description: "Unpriced Note", quantity: 1 },
+        { sourceKind: "reorder", sourceId: reorder!.id, description: "Brake Pad", quantity: 4, targetUnitCostMinor: 31000 },
+        { sourceKind: "requisition", sourceId: prKeep.id, description: "Keep PR Estimate", quantity: 2, targetUnitCostMinor: null },
+        { sourceKind: "requisition", sourceId: prOverride.id, description: "Override PR Estimate", quantity: 2, targetUnitCostMinor: 9200 },
+      ],
+    });
+
+    const savedItems = await rfqService.listItems(rfq.id);
+    expect(savedItems.map((i) => [i.description, i.targetUnitCostMinor, i.quotedUnitCostMinor])).toEqual([
+      ["Priced Note", 12500.5, 0],
+      ["Unpriced Note", 0, 0],
+      ["Brake Pad", 31000, 0],
+      ["Keep PR Estimate", 8500, 0],
+      ["Override PR Estimate", 9200, 0],
+    ]);
+
+    await expect(aiRfqs.saveAiRfq({
+      vendorId,
+      userId,
+      lines: [{ sourceKind: "notes", description: "Bad", quantity: 1, targetUnitCostMinor: -5 }],
+    })).rejects.toThrow("non-negative target unit cost");
+    await expect(aiRfqs.saveAiRfq({
+      vendorId,
+      userId,
+      lines: [{ sourceKind: "notes", description: "Bad precision", quantity: 1, targetUnitCostMinor: 10.123 }],
+    })).rejects.toThrow("non-negative target unit cost");
   });
 });

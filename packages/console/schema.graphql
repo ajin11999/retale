@@ -2935,6 +2935,11 @@ input AiRfqSaveLine {
   sourceId: ID
   description: String!
   quantity: Float
+
+  """
+  Optional budget estimate unit cost. Omit or pass null to keep a requisition line's estimate or 0.
+  """
+  targetUnitCostMinor: Float
 }
 
 input AiRfqSaveInput {
@@ -3206,6 +3211,11 @@ input RfqDraftLineEdit {
   variantId: ID
   description: String
   qtyRequested: Float
+
+  """
+  Omit to keep the current budget estimate (or inherit a linked requisition's estimate on a new line); pass null or 0 to clear.
+  """
+  targetUnitCostMinor: Float
 }
 
 input RfqDraftEdit {

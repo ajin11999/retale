@@ -5,7 +5,7 @@
 // `confirmCatalogImport` here.
 
 import { GraphQLError } from "graphql";
-import { requirePermission } from "../lib/authz.ts";
+import { requireAuth, requirePermission, resolvePermissions } from "../lib/authz.ts";
 import type { GraphQLContext } from "../lib/context.ts";
 import { WorkflowError } from "../services/agent-service.ts";
 import { checkLlmHealth } from "../services/catalog-extract-service.ts";
@@ -289,6 +289,14 @@ function asGraphQLError(e: unknown): never {
   throw e;
 }
 
+async function requireCatalogRead(ctx: GraphQLContext) {
+  const viewer = requireAuth(ctx);
+  const permissions = await resolvePermissions(ctx);
+  const key = (["vendor.catalog.manage", "purchase.edit", "purchase.create"] as const)
+    .find((candidate) => permissions.has(candidate)) ?? "vendor.catalog.manage";
+  await requirePermission(ctx, viewer.isRoot ? "vendor.catalog.manage" : key);
+}
+
 async function catalogTaskAction<T>(ctx: GraphQLContext, action: (userId: string) => Promise<T>) {
   const { userId } = await requirePermission(ctx, "vendor.catalog.import");
   try { return await action(userId); }
@@ -338,17 +346,17 @@ export const resolvers = {
       catalogTaskAction(ctx, () => tasks.getCatalogWorkbook(args.id, args.sheet, args.headerRow)),
     catalogItems: async (
       _: unknown,
-      args: { vendorId: string; search?: string; includeArchived?: boolean },
+      args: { vendorId: string; search?: string | null; includeArchived?: boolean | null },
       ctx: GraphQLContext,
     ) => {
-      await requirePermission(ctx, "vendor.catalog.manage");
+      await requireCatalogRead(ctx);
       return catalog.listCatalogItems(args.vendorId, {
-        search: args.search,
+        search: args.search ?? undefined,
         includeArchived: args.includeArchived ?? false,
       });
     },
     catalogItem: async (_: unknown, args: { id: string }, ctx: GraphQLContext) => {
-      await requirePermission(ctx, "vendor.catalog.manage");
+      await requireCatalogRead(ctx);
       try {
         return await catalog.getCatalogItem(args.id);
       } catch (e) {
@@ -356,11 +364,11 @@ export const resolvers = {
       }
     },
     catalogPriceHistory: async (_: unknown, args: { itemId: string }, ctx: GraphQLContext) => {
-      await requirePermission(ctx, "vendor.catalog.manage");
+      await requireCatalogRead(ctx);
       return catalog.listCatalogPriceHistory(args.itemId);
     },
     catalogPriceCompare: async (_: unknown, args: { variantId: string }, ctx: GraphQLContext) => {
-      await requirePermission(ctx, "vendor.catalog.manage");
+      await requireCatalogRead(ctx);
       return catalog.compareCatalogPrices(args.variantId);
     },
     catalogImports: async (_: unknown, args: { vendorId: string }, ctx: GraphQLContext) => {
