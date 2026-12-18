@@ -7,10 +7,12 @@ class LanguageSelectorButton extends StatelessWidget {
     super.key,
     this.iconOnly = false,
     this.textColor,
+    this.compact = false,
   });
 
   final bool iconOnly;
   final Color? textColor;
+  final bool compact;
 
   static Future<void> showLanguageDialog(BuildContext context) async {
     final i18n = I18nService.instance;
@@ -65,6 +67,21 @@ class LanguageSelectorButton extends StatelessWidget {
       return IconButton(
         tooltip: tr('common.language'),
         icon: const Icon(Icons.language),
+        iconSize: compact ? 18 : null,
+        padding: compact ? EdgeInsets.zero : null,
+        visualDensity: compact ? VisualDensity.compact : null,
+        constraints:
+            compact
+                ? const BoxConstraints(minWidth: 32, minHeight: 32)
+                : null,
+        style:
+            compact
+                ? IconButton.styleFrom(
+                  minimumSize: const Size(32, 32),
+                  padding: EdgeInsets.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                )
+                : null,
         onPressed: () => showLanguageDialog(context),
       );
     }

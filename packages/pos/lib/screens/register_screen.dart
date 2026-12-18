@@ -38,6 +38,68 @@ const _chargeShortcut = SingleActivator(
   control: true,
 );
 const _searchSlashShortcut = SingleActivator(LogicalKeyboardKey.slash);
+const _compactToolbarHeight = 38.0;
+
+const _digitKeys = <LogicalKeyboardKey>[
+  LogicalKeyboardKey.digit1,
+  LogicalKeyboardKey.digit2,
+  LogicalKeyboardKey.digit3,
+  LogicalKeyboardKey.digit4,
+  LogicalKeyboardKey.digit5,
+  LogicalKeyboardKey.digit6,
+  LogicalKeyboardKey.digit7,
+  LogicalKeyboardKey.digit8,
+  LogicalKeyboardKey.digit9,
+];
+const _numpadDigitKeys = <LogicalKeyboardKey>[
+  LogicalKeyboardKey.numpad1,
+  LogicalKeyboardKey.numpad2,
+  LogicalKeyboardKey.numpad3,
+  LogicalKeyboardKey.numpad4,
+  LogicalKeyboardKey.numpad5,
+  LogicalKeyboardKey.numpad6,
+  LogicalKeyboardKey.numpad7,
+  LogicalKeyboardKey.numpad8,
+  LogicalKeyboardKey.numpad9,
+];
+const _physicalDigitKeys = <PhysicalKeyboardKey>[
+  PhysicalKeyboardKey.digit1,
+  PhysicalKeyboardKey.digit2,
+  PhysicalKeyboardKey.digit3,
+  PhysicalKeyboardKey.digit4,
+  PhysicalKeyboardKey.digit5,
+  PhysicalKeyboardKey.digit6,
+  PhysicalKeyboardKey.digit7,
+  PhysicalKeyboardKey.digit8,
+  PhysicalKeyboardKey.digit9,
+];
+const _physicalNumpadDigitKeys = <PhysicalKeyboardKey>[
+  PhysicalKeyboardKey.numpad1,
+  PhysicalKeyboardKey.numpad2,
+  PhysicalKeyboardKey.numpad3,
+  PhysicalKeyboardKey.numpad4,
+  PhysicalKeyboardKey.numpad5,
+  PhysicalKeyboardKey.numpad6,
+  PhysicalKeyboardKey.numpad7,
+  PhysicalKeyboardKey.numpad8,
+  PhysicalKeyboardKey.numpad9,
+];
+
+int? _digitIndexForEvent(
+  KeyEvent event, {
+  required bool allowPhysicalFallback,
+}) {
+  final topRow = _digitKeys.indexOf(event.logicalKey);
+  if (topRow != -1) return topRow;
+  final numpad = _numpadDigitKeys.indexOf(event.logicalKey);
+  if (numpad != -1) return numpad;
+  if (!allowPhysicalFallback) return null;
+  final physicalTop = _physicalDigitKeys.indexOf(event.physicalKey);
+  if (physicalTop != -1) return physicalTop;
+  final physicalNumpad = _physicalNumpadDigitKeys.indexOf(event.physicalKey);
+  if (physicalNumpad != -1) return physicalNumpad;
+  return null;
+}
 
 /// The register: curated picks and catalog search share one active cart.
 class RegisterScreen extends StatefulWidget {
@@ -52,7 +114,11 @@ class RegisterScreen extends StatefulWidget {
 class _RegisterScreenState extends State<RegisterScreen> {
   Register _register = Register();
   final _searchController = TextEditingController();
-  final _searchFocus = FocusNode();
+  late final _searchFocus = FocusNode(
+    debugLabel: 'register-search',
+    onKeyEvent: _handleSearchKeyEvent,
+  );
+  final _resultsFocus = FocusNode(debugLabel: 'register-results');
   final _cache = ProductCache.instance;
   final _sync = SyncService.instance;
   final _connectivity = ConnectivityService.instance;
@@ -69,9 +135,22 @@ class _RegisterScreenState extends State<RegisterScreen> {
   bool _pickerLoading = false;
   bool _pickerUnavailable = false;
   bool _pickerStale = false;
+  int? _highlightedResultIndex;
 
   bool get _showGrid =>
       !_searchActive && (_preferGrid ?? (_pickerLayout?.hasItems ?? false));
+
+  bool get _isSearchPending => _searchActive && _query != _searchController.text;
+
+  bool get _canPickResult =>
+      !_showGrid &&
+      _catalogError == null &&
+      !_isSearchPending &&
+      _results.isNotEmpty;
+
+  bool get _hasTextInputFocus =>
+      _searchFocus.hasFocus ||
+      FocusManager.instance.primaryFocus?.context?.widget is EditableText;
 
   /// The most recent completed sale, kept so Ctrl+P can reprint it.
   _CompletedSale? _lastSale;
@@ -82,6 +161,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
     _results = _cache.searchVariants('');
     _restoreCarts();
     _connectivity.addListener(_onConnectivityChanged);
+    _searchFocus.addListener(_onSearchFocusChanged);
     _refreshRegister();
     _sync.flushQueue();
     // Handle register keys here so they also work with focus in search on web.
@@ -93,11 +173,22 @@ class _RegisterScreenState extends State<RegisterScreen> {
     HardwareKeyboard.instance.removeHandler(_handleKey);
     _debounce?.cancel();
     _connectivity.removeListener(_onConnectivityChanged);
+    _searchFocus.removeListener(_onSearchFocusChanged);
     _searchController.dispose();
     _searchFocus.dispose();
+    _resultsFocus.dispose();
     _register.removeListener(_persistCarts);
     _register.dispose();
     super.dispose();
+  }
+
+  void _onSearchFocusChanged() {
+    if (!mounted) return;
+    setState(() {
+      if (_searchFocus.hasFocus) {
+        _highlightedResultIndex = null;
+      }
+    });
   }
 
   /// Bring back the carts parked on this POS — they outlive a shift close and an
@@ -135,15 +226,92 @@ class _RegisterScreenState extends State<RegisterScreen> {
     'shortcut': 'Ctrl+${_chargeShortcut.trigger.keyLabel}',
   });
 
+  KeyEventResult _handleSearchKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is KeyUpEvent) return KeyEventResult.ignored;
+    if (ModalRoute.of(context)?.isCurrent != true) {
+      return KeyEventResult.ignored;
+    }
+    final keyboard = HardwareKeyboard.instance;
+    final noModifiers =
+        !keyboard.isAltPressed &&
+        !keyboard.isControlPressed &&
+        !keyboard.isMetaPressed &&
+        !keyboard.isShiftPressed;
+    if (noModifiers && event.logicalKey == LogicalKeyboardKey.arrowDown) {
+      if (event is KeyDownEvent) {
+        _flushPendingSearch();
+        if (_canPickResult) {
+          _enterResultPickMode();
+          return KeyEventResult.handled;
+        }
+      }
+      return KeyEventResult.ignored;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  KeyEventResult _handleResultsKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is KeyUpEvent) return KeyEventResult.ignored;
+    if (ModalRoute.of(context)?.isCurrent != true) {
+      return KeyEventResult.ignored;
+    }
+    final keyboard = HardwareKeyboard.instance;
+    final noModifiers =
+        !keyboard.isAltPressed &&
+        !keyboard.isControlPressed &&
+        !keyboard.isMetaPressed &&
+        !keyboard.isShiftPressed;
+    if (!noModifiers || !_canPickResult) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+
+    if (key == LogicalKeyboardKey.arrowDown) {
+      if (event is KeyDownEvent) {
+        final next =
+            _highlightedResultIndex == null
+                ? 0
+                : (_highlightedResultIndex! + 1).clamp(0, _results.length - 1);
+        setState(() => _highlightedResultIndex = next);
+      }
+      return KeyEventResult.handled;
+    }
+
+    if (key == LogicalKeyboardKey.arrowUp) {
+      if (event is KeyDownEvent) {
+        final current = _highlightedResultIndex;
+        if (current == null || current <= 0) {
+          _searchFocus.requestFocus();
+          _searchController.selection = TextSelection.collapsed(
+            offset: _searchController.text.length,
+          );
+        } else {
+          setState(() => _highlightedResultIndex = current - 1);
+        }
+      }
+      return KeyEventResult.handled;
+    }
+
+    if ((key == LogicalKeyboardKey.enter ||
+            key == LogicalKeyboardKey.numpadEnter) &&
+        _highlightedResultIndex != null) {
+      if (event is KeyDownEvent) {
+        _pickResultAt(_highlightedResultIndex!);
+      }
+      return KeyEventResult.handled;
+    }
+
+    return KeyEventResult.ignored;
+  }
+
   /// Register shortcuts stay on the frontmost route.
   bool _handleKey(KeyEvent event) {
     if (event is KeyUpEvent) return false;
     if (ModalRoute.of(context)?.isCurrent != true) return false;
     if (_handleCartShortcut(event, onCharge: _checkout)) return true;
+    if (_handleDigitPickShortcut(event)) return true;
     if (event is! KeyDownEvent) return false;
     final key = event.logicalKey;
     if (key == LogicalKeyboardKey.f2 ||
-        (!_searchFocus.hasFocus &&
+        (!_hasTextInputFocus &&
             _searchSlashShortcut.accepts(event, HardwareKeyboard.instance))) {
       _searchFocus.requestFocus();
       _searchController.selection = TextSelection(
@@ -156,10 +324,50 @@ class _RegisterScreenState extends State<RegisterScreen> {
       _selectView(grid: !_showGrid);
       return true;
     }
-    if (key == LogicalKeyboardKey.escape && _searchController.text.isNotEmpty) {
-      _clearSearch();
+    if (key == LogicalKeyboardKey.escape) {
+      if (_searchController.text.isNotEmpty) {
+        _clearSearch();
+        return true;
+      }
+      if (_highlightedResultIndex != null) {
+        setState(() => _highlightedResultIndex = null);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool _handleDigitPickShortcut(KeyEvent event) {
+    final keyboard = HardwareKeyboard.instance;
+    final hasCtrlOrMeta = keyboard.isControlPressed || keyboard.isMetaPressed;
+    final isAltOnly =
+        keyboard.isAltPressed && !hasCtrlOrMeta && !keyboard.isShiftPressed;
+    final noModifiers =
+        !keyboard.isAltPressed && !hasCtrlOrMeta && !keyboard.isShiftPressed;
+
+    // Alt+1..9 picks directly from the visible list even while typing in search.
+    if (isAltOnly && !_showGrid && _catalogError == null) {
+      final index = _digitIndexForEvent(event, allowPhysicalFallback: true);
+      if (index != null) {
+        if (event is KeyDownEvent &&
+            !_isSearchPending &&
+            index < _results.length) {
+          _pickResultAt(index);
+        }
+        return true;
+      }
+    }
+
+    if (!noModifiers || _hasTextInputFocus || !_canPickResult) return false;
+
+    final index = _digitIndexForEvent(event, allowPhysicalFallback: false);
+    if (index != null) {
+      if (event is KeyDownEvent && index < _results.length) {
+        _pickResultAt(index);
+      }
       return true;
     }
+
     return false;
   }
 
@@ -216,6 +424,11 @@ class _RegisterScreenState extends State<RegisterScreen> {
         setState(() {
           _catalogLoading = false;
           _results = _cache.searchVariants(_query);
+          if (_highlightedResultIndex != null &&
+              _highlightedResultIndex! >= _results.length) {
+            _highlightedResultIndex =
+                _results.isEmpty ? null : _results.length - 1;
+          }
         });
       }
     }
@@ -307,7 +520,28 @@ class _RegisterScreenState extends State<RegisterScreen> {
       _searchActive = text.trim().isNotEmpty;
       _query = text;
       _results = _cache.searchVariants(text);
+      _highlightedResultIndex = null;
     });
+  }
+
+  void _flushPendingSearch() {
+    if (_searchController.text == _query) return;
+    _debounce?.cancel();
+    _applySearch(_searchController.text);
+  }
+
+  void _enterResultPickMode() {
+    if (_results.isEmpty) return;
+    _resultsFocus.requestFocus();
+    setState(() => _highlightedResultIndex = 0);
+  }
+
+  void _pickResultAt(int index) {
+    if (index < 0 || index >= _results.length) return;
+    _addVariant(_results[index]);
+    if (!_searchFocus.hasFocus) {
+      setState(() => _highlightedResultIndex = index);
+    }
   }
 
   void _clearSearch() {
@@ -318,12 +552,16 @@ class _RegisterScreenState extends State<RegisterScreen> {
 
   void _selectView({required bool grid}) {
     if (grid) _clearSearch();
-    setState(() => _preferGrid = grid);
+    setState(() {
+      _preferGrid = grid;
+      if (grid) _highlightedResultIndex = null;
+    });
   }
 
   void _submitSearch(String input) {
     final text = input.trim().toLowerCase();
     if (text.isEmpty) return;
+    _debounce?.cancel();
     final results = _cache.searchVariants(text);
     final exactSku = results.where(
       (item) => item.variant.sku.toLowerCase() == text,
@@ -334,10 +572,22 @@ class _RegisterScreenState extends State<RegisterScreen> {
             : results.where(
               (item) => item.variant.barcode?.toLowerCase() == text,
             );
-    if (exact.length != 1) return;
-    _addVariant(exact.first);
-    _clearSearch();
-    _searchFocus.requestFocus();
+    if (exact.length == 1) {
+      _addVariant(exact.first);
+      _clearSearch();
+      _searchFocus.requestFocus();
+      return;
+    }
+    if (!_searchActive || _query != input) {
+      setState(() {
+        _searchActive = true;
+        _query = input;
+        _results = results;
+      });
+    }
+    if (results.isNotEmpty) {
+      _enterResultPickMode();
+    }
   }
 
   void _addVariant(CatalogVariant item) =>
@@ -410,6 +660,16 @@ class _RegisterScreenState extends State<RegisterScreen> {
   }
 
   Future<void> _closeShift() async {
+    // Try to flush any queued offline sales first so they sync into this open
+    // shift and are reflected in the drawer's expected cash figure.
+    if (_sync.pendingCount > 0) {
+      await _sync.flushQueue();
+    }
+    if (!mounted) return;
+    final unsyncedForShift =
+        _sync.queuedOrders
+            .where((o) => o.posSessionId == widget.session.id)
+            .length;
     // Best effort: the dialog still works offline, just without the figure.
     num? expectedCash;
     try {
@@ -434,6 +694,26 @@ class _RegisterScreenState extends State<RegisterScreen> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                if (unsyncedForShift > 0) ...[
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: Colors.amber.shade50,
+                      border: Border.all(color: Colors.amber.shade400),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      tr('session.unsyncedQueuedWarning', {
+                        'count': unsyncedForShift,
+                      }),
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: Colors.amber.shade900,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                ],
                 if (expected != null) ...[
                   Text(
                     tr('session.drawerShouldHold', {
@@ -471,13 +751,15 @@ class _RegisterScreenState extends State<RegisterScreen> {
             ],
           ),
     );
+    final closingText = controller.text;
+    controller.dispose();
     if (confirmed != true) return;
     try {
       await GraphQLService.instance.mutate(
         Ops.closeSession,
         variables: {
           'id': widget.session.id,
-          'closingCashMinor': Money.parse(controller.text),
+          'closingCashMinor': Money.parse(closingText),
         },
       );
       // The shift is closed server-side; drop the offline-resume cache so the
@@ -491,6 +773,30 @@ class _RegisterScreenState extends State<RegisterScreen> {
   }
 
   Future<void> _logout() async {
+    final pending = _sync.pendingCount;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder:
+          (ctx) => AlertDialog(
+            title: Text(tr('auth.confirmLogoutTitle')),
+            content: Text(
+              pending > 0
+                  ? tr('auth.confirmLogoutWithQueued', {'count': pending})
+                  : tr('auth.confirmLogoutBody'),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: Text(tr('common.cancel')),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: Text(tr('register.logout')),
+              ),
+            ],
+          ),
+    );
+    if (confirmed != true) return;
     await AuthService.instance.logout();
     if (mounted) RouterScreen.goHome(context);
   }
@@ -504,6 +810,14 @@ class _RegisterScreenState extends State<RegisterScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final inlineStatus = MediaQuery.sizeOf(context).width >= 600;
+    final compactIconStyle = IconButton.styleFrom(
+      minimumSize: const Size(32, 32),
+      padding: EdgeInsets.zero,
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+    );
+    const compactIconConstraints = BoxConstraints(minWidth: 32, minHeight: 32);
+
     return CallbackShortcuts(
       // Ctrl+P reprints the last completed sale. Works on the Windows/Linux
       // desktop register; on web the browser may claim the shortcut first.
@@ -513,24 +827,52 @@ class _RegisterScreenState extends State<RegisterScreen> {
       },
       child: Scaffold(
         appBar: AppBar(
+          toolbarHeight: _compactToolbarHeight,
+          leadingWidth: 36,
+          titleSpacing: 4,
+          shape:
+              inlineStatus
+                  ? Border(
+                    bottom: BorderSide(color: Theme.of(context).dividerColor),
+                  )
+                  : null,
           leading: Padding(
-            padding: const EdgeInsets.all(10),
-            child: Image.asset('assets/logo.png'),
+            padding: const EdgeInsets.only(left: 10, right: 4),
+            child: Center(
+              child: Image.asset('assets/logo.png', width: 20, height: 20),
+            ),
           ),
           title: Text(
             '${tr('register.title')} · ${AppConfig.instance.posId ?? ''}',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
           ),
           actions: [
-            const LanguageSelectorButton(iconOnly: true),
+            if (inlineStatus)
+              _StatusBar(
+                connectivity: _connectivity,
+                sync: _sync,
+                compactPill: true,
+              ),
+            const LanguageSelectorButton(iconOnly: true, compact: true),
             IconButton(
               tooltip: tr('register.refreshCatalog'),
               icon: const Icon(Icons.sync),
+              iconSize: 18,
+              padding: EdgeInsets.zero,
+              constraints: compactIconConstraints,
+              style: compactIconStyle,
               onPressed:
                   _catalogLoading || _pickerLoading ? null : _refreshRegister,
             ),
             IconButton(
               tooltip: tr('register.shiftOrders'),
               icon: const Icon(Icons.receipt_long),
+              iconSize: 18,
+              padding: EdgeInsets.zero,
+              constraints: compactIconConstraints,
+              style: compactIconStyle,
               onPressed:
                   () => Navigator.of(context).push(
                     MaterialPageRoute(
@@ -541,43 +883,57 @@ class _RegisterScreenState extends State<RegisterScreen> {
                     ),
                   ),
             ),
-            PopupMenuButton<String>(
-              onSelected: (v) {
-                if (v == 'language') {
-                  LanguageSelectorButton.showLanguageDialog(context);
-                }
-                if (v == 'close') _closeShift();
-                if (v == 'logout') _logout();
-              },
-              itemBuilder:
-                  (_) => [
-                    PopupMenuItem(
-                      value: 'language',
-                      child: Row(
-                        children: [
-                          const Icon(Icons.language, size: 18),
-                          const SizedBox(width: 8),
-                          Text(
-                            '${tr('common.language')} (${I18nService.instance.currentLocaleName})',
-                          ),
-                        ],
+            SizedBox(
+              width: 32,
+              height: 32,
+              child: PopupMenuButton<String>(
+                padding: EdgeInsets.zero,
+                iconSize: 18,
+                style: compactIconStyle,
+                onSelected: (v) {
+                  if (v == 'language') {
+                    LanguageSelectorButton.showLanguageDialog(context);
+                  }
+                  if (v == 'close') _closeShift();
+                  if (v == 'logout') _logout();
+                },
+                itemBuilder:
+                    (_) => [
+                      PopupMenuItem(
+                        value: 'language',
+                        child: Row(
+                          children: [
+                            const Icon(Icons.language, size: 18),
+                            const SizedBox(width: 8),
+                            Flexible(
+                              child: Text(
+                                '${tr('common.language')} (${I18nService.instance.currentLocaleName})',
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
-                    ),
-                    PopupMenuItem(
-                      value: 'close',
-                      child: Text(tr('register.closeShift')),
-                    ),
-                    PopupMenuItem(
-                      value: 'logout',
-                      child: Text(tr('register.logout')),
-                    ),
-                  ],
+                      PopupMenuItem(
+                        value: 'close',
+                        child: Text(tr('register.closeShift')),
+                      ),
+                      PopupMenuItem(
+                        value: 'logout',
+                        child: Text(tr('register.logout')),
+                      ),
+                    ],
+              ),
             ),
+            const SizedBox(width: 4),
           ],
-          bottom: PreferredSize(
-            preferredSize: const Size.fromHeight(28),
-            child: _StatusBar(connectivity: _connectivity, sync: _sync),
-          ),
+          bottom:
+              inlineStatus
+                  ? null
+                  : PreferredSize(
+                    preferredSize: const Size.fromHeight(20),
+                    child: _StatusBar(connectivity: _connectivity, sync: _sync),
+                  ),
         ),
         body: AnimatedBuilder(
           animation: _register,
@@ -600,10 +956,15 @@ class _RegisterScreenState extends State<RegisterScreen> {
                               const LinearProgressIndicator(),
                             _buildOpenPriceActions(),
                             Expanded(
-                              child:
-                                  _showGrid
-                                      ? _buildQuickPicker()
-                                      : _buildResults(),
+                              child: Focus(
+                                focusNode: _resultsFocus,
+                                skipTraversal: true,
+                                onKeyEvent: _handleResultsKeyEvent,
+                                child:
+                                    _showGrid
+                                        ? _buildQuickPicker()
+                                        : _buildResults(),
+                              ),
                             ),
                             if (!showCartPane) _buildCartSummary(),
                           ],
@@ -634,16 +995,37 @@ class _RegisterScreenState extends State<RegisterScreen> {
       onChanged: _onSearchChanged,
       onSubmitted: _submitSearch,
       textInputAction: TextInputAction.search,
+      style: const TextStyle(fontSize: 14),
       decoration: InputDecoration(
-        prefixIcon: const Icon(Icons.search),
+        isDense: true,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
+        prefixIcon: const Icon(Icons.search, size: 18),
+        prefixIconConstraints: const BoxConstraints(
+          minWidth: 32,
+          minHeight: 30,
+        ),
         suffixIcon:
             _searchActive
                 ? IconButton(
                   tooltip: tr('register.clearSearch'),
-                  icon: const Icon(Icons.clear),
+                  icon: const Icon(Icons.clear, size: 16),
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 30,
+                    minHeight: 30,
+                  ),
+                  style: IconButton.styleFrom(
+                    minimumSize: const Size(30, 30),
+                    padding: EdgeInsets.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
                   onPressed: _clearSearch,
                 )
                 : null,
+        suffixIconConstraints: const BoxConstraints(
+          minWidth: 30,
+          minHeight: 30,
+        ),
         hintText: tr('register.searchHint'),
         border: const OutlineInputBorder(),
       ),
@@ -653,37 +1035,57 @@ class _RegisterScreenState extends State<RegisterScreen> {
         ButtonSegment(
           value: true,
           label: Text(tr('register.gridView')),
-          icon: const Icon(Icons.grid_view_rounded),
+          icon: const Icon(Icons.grid_view_rounded, size: 16),
         ),
         ButtonSegment(
           value: false,
           label: Text(tr('register.listView')),
-          icon: const Icon(Icons.view_list_rounded),
+          icon: const Icon(Icons.view_list_rounded, size: 16),
         ),
       ],
       selected: {_showGrid},
       showSelectedIcon: false,
+      style: SegmentedButton.styleFrom(
+        visualDensity: const VisualDensity(horizontal: -2, vertical: -3),
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        textStyle: const TextStyle(fontSize: 13),
+      ).copyWith(
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        minimumSize: const WidgetStatePropertyAll(Size(0, 32)),
+      ),
       onSelectionChanged: (selection) => _selectView(grid: selection.single),
     );
     return Padding(
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.fromLTRB(10, 6, 10, 4),
       child: LayoutBuilder(
         builder:
             (context, constraints) =>
                 constraints.maxWidth < 550
                     ? Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [search, const SizedBox(height: 8), toggle],
+                      children: [search, const SizedBox(height: 6), toggle],
                     )
                     : Row(
                       children: [
                         Expanded(child: search),
-                        const SizedBox(width: 12),
+                        const SizedBox(width: 8),
                         toggle,
                       ],
                     ),
       ),
     );
+  }
+
+  Map<String, int> _activeCartQuantities() {
+    final quantities = <String, int>{};
+    for (final line in _register.active.lines) {
+      quantities.update(
+        line.variant.id,
+        (qty) => qty + line.qty,
+        ifAbsent: () => line.qty,
+      );
+    }
+    return quantities;
   }
 
   Widget _buildQuickPicker() {
@@ -703,21 +1105,13 @@ class _RegisterScreenState extends State<RegisterScreen> {
         ),
       );
     }
-    final quantities = <String, int>{};
-    for (final line in _register.active.lines) {
-      quantities.update(
-        line.variant.id,
-        (qty) => qty + line.qty,
-        ifAbsent: () => line.qty,
-      );
-    }
 
     return QuickPickerGrid(
       groups: layout.groups,
       selectedKey: _selectedGroupKey ?? layout.defaultGroupKey!,
       onGroupSelected: (key) => setState(() => _selectedGroupKey = key),
       findVariant: _cache.findVariant,
-      quantities: quantities,
+      quantities: _activeCartQuantities(),
       usingSavedLayout: _pickerStale,
       onAdd: _addVariant,
     );
@@ -731,13 +1125,15 @@ class _RegisterScreenState extends State<RegisterScreen> {
       alignment: Alignment.centerLeft,
       child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+        padding: const EdgeInsets.fromLTRB(10, 0, 10, 4),
         child: Row(
-          spacing: 8,
+          spacing: 6,
           children: [
             for (final product in items)
               ActionChip(
-                avatar: const Icon(Icons.add, size: 18),
+                visualDensity: VisualDensity.compact,
+                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                avatar: const Icon(Icons.add, size: 16),
                 label: Text(product.name),
                 onPressed: () => _pickOpenPrice(product),
               ),
@@ -793,12 +1189,15 @@ class _RegisterScreenState extends State<RegisterScreen> {
     if (_catalogError != null) {
       return ErrorRetry(message: _catalogError!, onRetry: _refreshCatalog);
     }
-    if (_searchActive && _query != _searchController.text) {
+    if (_isSearchPending) {
       return const Center(child: CircularProgressIndicator());
     }
     if (_results.isEmpty) {
       return Center(child: Text(tr('register.noMatchingProducts')));
     }
+    final scheme = Theme.of(context).colorScheme;
+    final directPickActive = !_hasTextInputFocus;
+    final quantities = _activeCartQuantities();
     return ListView.separated(
       key: PageStorageKey('register-variant-list:$_query'),
       itemCount: _results.length,
@@ -808,20 +1207,61 @@ class _RegisterScreenState extends State<RegisterScreen> {
         final product = item.product;
         final variant = item.variant;
         final label = variant.label;
+        final qty = quantities[variant.id] ?? 0;
         return ListTile(
           key: ValueKey(variant.id),
+          dense: true,
+          visualDensity: const VisualDensity(horizontal: 0, vertical: -3),
+          minVerticalPadding: 4,
+          minLeadingWidth: 22,
+          horizontalTitleGap: 10,
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: 10,
+            vertical: 0,
+          ),
+          selected: _highlightedResultIndex == i,
+          selectedTileColor: scheme.primaryContainer.withValues(alpha: 0.35),
+          leading:
+              i < 9
+                  ? _ResultShortcutBadge(
+                    number: i + 1,
+                    directActive: directPickActive,
+                  )
+                  : const SizedBox(width: 22),
           title: Text(
             label == null || label.isEmpty
                 ? product.name
                 : '${product.name} · $label',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w500),
           ),
           subtitle: Text(
             variant.sku,
-            style: const TextStyle(fontSize: 12, fontFamily: 'monospace'),
+            style: const TextStyle(fontSize: 11.5, fontFamily: 'monospace'),
           ),
-          trailing: Text(
-            Money.format(variant.priceMinor),
-            style: const TextStyle(fontWeight: FontWeight.bold),
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (qty > 0) ...[
+                Text(
+                  '×$qty',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                    color: scheme.primary,
+                  ),
+                ),
+                const SizedBox(width: 8),
+              ],
+              Text(
+                Money.format(variant.priceMinor),
+                style: const TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ],
           ),
           onTap: () => _addVariant(item),
         );
@@ -929,8 +1369,9 @@ class _RegisterScreenState extends State<RegisterScreen> {
           child:
               cart.isEmpty
                   ? Center(child: Text(tr('register.cartEmpty')))
-                  : ListView.builder(
+                  : ListView.separated(
                     itemCount: cart.lines.length,
+                    separatorBuilder: (_, _) => const Divider(height: 1),
                     itemBuilder:
                         (context, i) =>
                             _CartLineTile(cart: cart, line: cart.lines[i]),
@@ -938,16 +1379,22 @@ class _RegisterScreenState extends State<RegisterScreen> {
         ),
         const Divider(height: 1),
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
+          padding: const EdgeInsets.fromLTRB(12, 6, 6, 4),
           child: Row(
             children: [
-              Text(tr('register.total'), style: const TextStyle(fontSize: 18)),
+              Text(
+                tr('register.total'),
+                style: const TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
               Expanded(
                 child: Text(
                   Money.format(cart.totalMinor),
                   textAlign: TextAlign.end,
                   style: const TextStyle(
-                    fontSize: 22,
+                    fontSize: 20,
                     fontWeight: FontWeight.bold,
                   ),
                 ),
@@ -955,31 +1402,58 @@ class _RegisterScreenState extends State<RegisterScreen> {
               IconButton(
                 tooltip: tr('register.marginBreakdown'),
                 icon: const Icon(Icons.insights_outlined),
+                iconSize: 18,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                style: IconButton.styleFrom(
+                  minimumSize: const Size(32, 32),
+                  padding: EdgeInsets.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
                 onPressed: cart.isEmpty ? null : () => _showMargins(cart),
               ),
             ],
           ),
         ),
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-          child: SizedBox(
-            width: double.infinity,
-            child: FilledButton.icon(
-              icon: const Icon(Icons.payments),
-              label: Text(_chargeButtonLabel),
-              onPressed: cart.isEmpty ? null : onCharge ?? _checkout,
-            ),
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-          child: SizedBox(
-            width: double.infinity,
-            child: OutlinedButton.icon(
-              icon: const Icon(Icons.assignment_return),
-              label: Text(tr('register.return')),
-              onPressed: cart.isEmpty ? null : onReturn ?? _startReturnFromCart,
-            ),
+          padding: const EdgeInsets.fromLTRB(12, 2, 12, 10),
+          child: Row(
+            children: [
+              Expanded(
+                child: FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                  ),
+                  icon: const Icon(Icons.payments, size: 18),
+                  label: Text(
+                    _chargeButtonLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  onPressed: cart.isEmpty ? null : onCharge ?? _checkout,
+                ),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 10,
+                  ),
+                ),
+                icon: const Icon(Icons.assignment_return, size: 18),
+                label: Text(tr('register.return')),
+                onPressed:
+                    cart.isEmpty ? null : onReturn ?? _startReturnFromCart,
+              ),
+            ],
           ),
         ),
       ],
@@ -1218,12 +1692,73 @@ class _RegisterScreenState extends State<RegisterScreen> {
   }
 }
 
-/// The thin online/offline + pending-queue strip under the app bar.
+/// Number keycap badge on the top 1–9 search results. Highlights in primary
+/// tint when plain 1–9 selection is active (focus outside the search field).
+class _ResultShortcutBadge extends StatelessWidget {
+  const _ResultShortcutBadge({
+    required this.number,
+    required this.directActive,
+  });
+
+  final int number;
+  final bool directActive;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Tooltip(
+      message: directActive ? '$number' : 'Alt+$number',
+      child: Container(
+        width: 22,
+        height: 20,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color:
+              directActive
+                  ? scheme.primaryContainer
+                  : scheme.surfaceContainerHighest,
+          borderRadius: BorderRadius.circular(4),
+          border: Border.all(
+            color:
+                directActive
+                    ? scheme.primary.withValues(alpha: 0.45)
+                    : scheme.outlineVariant,
+          ),
+        ),
+        child: Text(
+          '$number',
+          style: TextStyle(
+            fontSize: 11,
+            fontFamily: 'monospace',
+            fontWeight: FontWeight.bold,
+            color:
+                directActive
+                    ? scheme.onPrimaryContainer
+                    : scheme.onSurfaceVariant,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The online/offline + pending-queue indicator.
+///
+/// Renders as a compact pill inside the app bar on wide screens (reclaiming the
+/// extra status-strip row on compact laptops), or a thin strip beneath the app
+/// bar on narrow viewports. Tapping when orders are queued opens a read-only
+/// overview of saved offline sales and lets the cashier trigger an immediate
+/// retry.
 class _StatusBar extends StatelessWidget {
-  const _StatusBar({required this.connectivity, required this.sync});
+  const _StatusBar({
+    required this.connectivity,
+    required this.sync,
+    this.compactPill = false,
+  });
 
   final ConnectivityService connectivity;
   final SyncService sync;
+  final bool compactPill;
 
   @override
   Widget build(BuildContext context) {
@@ -1232,20 +1767,178 @@ class _StatusBar extends StatelessWidget {
       builder: (context, _) {
         final online = connectivity.isOnline;
         final pending = sync.pendingCount;
-        final color = online ? Colors.green.shade700 : Colors.orange.shade800;
+        final failed = sync.failedCount;
+        final color =
+            failed > 0
+                ? Colors.red.shade700
+                : online
+                ? Colors.green.shade700
+                : Colors.orange.shade800;
         final parts = <String>[
           online ? tr('register.onlineMode') : tr('register.offlineMode'),
-          if (pending > 0) tr('register.pendingQueued', {'count': pending}),
+          if (pending > 0)
+            failed > 0
+                ? tr('register.pendingQueuedNeedsAttention', {
+                  'count': pending,
+                  'failed': failed,
+                })
+                : tr('register.pendingQueued', {'count': pending}),
         ];
-        return Container(
+        void openQueuedDialog() => showDialog<void>(
+          context: context,
+          builder: (_) => _QueuedOrdersDialog(sync: sync),
+        );
+
+        if (compactPill) {
+          final pill = Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+            decoration: BoxDecoration(
+              color: color,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Text(
+              parts.join(' · '),
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                height: 1.2,
+              ),
+            ),
+          );
+          return Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            child: Center(
+              child:
+                  pending == 0
+                      ? pill
+                      : InkWell(
+                        borderRadius: BorderRadius.circular(12),
+                        onTap: openQueuedDialog,
+                        child: pill,
+                      ),
+            ),
+          );
+        }
+
+        final strip = Container(
           width: double.infinity,
           color: color,
-          padding: const EdgeInsets.symmetric(vertical: 4),
+          padding: const EdgeInsets.symmetric(vertical: 2),
           child: Text(
             parts.join('  ·  '),
             textAlign: TextAlign.center,
-            style: const TextStyle(color: Colors.white, fontSize: 12),
+            style: const TextStyle(color: Colors.white, fontSize: 11),
           ),
+        );
+        if (pending == 0) return strip;
+        return InkWell(onTap: openQueuedDialog, child: strip);
+      },
+    );
+  }
+}
+
+/// Read-only overview of offline sales waiting in [OrderQueue], with a manual
+/// retry button. Intentionally provides no delete/clear action so queued sales
+/// can never be accidentally wiped.
+class _QueuedOrdersDialog extends StatelessWidget {
+  const _QueuedOrdersDialog({required this.sync});
+
+  final SyncService sync;
+
+  static String _formatCreatedAt(String iso) {
+    final dt = DateTime.tryParse(iso)?.toLocal();
+    if (dt == null) return iso;
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${dt.year}-${two(dt.month)}-${two(dt.day)} '
+        '${two(dt.hour)}:${two(dt.minute)}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: sync,
+      builder: (context, _) {
+        final orders = sync.queuedOrders;
+        return AlertDialog(
+          title: Text(
+            tr('register.queuedOrdersTitle', {'count': orders.length}),
+          ),
+          content: SizedBox(
+            width: 420,
+            child:
+                orders.isEmpty
+                    ? Text(tr('register.queuedOrdersEmpty'))
+                    : ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 340),
+                      child: ListView.separated(
+                        shrinkWrap: true,
+                        itemCount: orders.length,
+                        separatorBuilder: (_, __) => const Divider(height: 1),
+                        itemBuilder: (context, i) {
+                          final order = orders[i];
+                          final itemCount = order.items.fold<int>(
+                            0,
+                            (sum, item) =>
+                                sum + ((item['qty'] as num?)?.toInt() ?? 1),
+                          );
+                          return ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(
+                              order.hasError
+                                  ? Icons.error_outline
+                                  : Icons.schedule,
+                              color:
+                                  order.hasError
+                                      ? Colors.red.shade700
+                                      : Colors.orange.shade800,
+                            ),
+                            title: Text(
+                              '${Money.format(order.totalMinor)}  ·  ${tr('register.itemCount', {'count': itemCount})}',
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            subtitle: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(_formatCreatedAt(order.createdAt)),
+                                Text(
+                                  order.hasError
+                                      ? order.lastError!
+                                      : tr('register.queuedOrderWaiting'),
+                                  style: TextStyle(
+                                    color:
+                                        order.hasError
+                                            ? Colors.red.shade700
+                                            : Theme.of(context).hintColor,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+          ),
+          actions: [
+            if (orders.isNotEmpty)
+              FilledButton.tonalIcon(
+                icon: const Icon(Icons.sync, size: 18),
+                label: Text(
+                  sync.busy
+                      ? tr('register.syncing')
+                      : tr('register.retrySync'),
+                ),
+                onPressed: sync.busy ? null : () => sync.flushQueue(),
+              ),
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: Text(tr('common.close')),
+            ),
+          ],
         );
       },
     );
@@ -1368,7 +2061,7 @@ class _CartRail extends StatelessWidget {
   }
 }
 
-/// A single editable cart line: name, qty stepper, line total.
+/// A single editable cart line: name, unit price, qty stepper, line total.
 class _CartLineTile extends StatelessWidget {
   const _CartLineTile({required this.cart, required this.line});
 
@@ -1377,62 +2070,114 @@ class _CartLineTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
     final overridden = line.overridePriceMinor != null;
-    return ListTile(
+    final stepperStyle = IconButton.styleFrom(
+      minimumSize: const Size(26, 26),
+      padding: EdgeInsets.zero,
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+    );
+    const stepperConstraints = BoxConstraints(minWidth: 26, minHeight: 26);
+
+    return InkWell(
       onTap: () => _edit(context),
-      title: Text(line.clerkName),
-      subtitle: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
-            children: [
-              if (overridden || line.hasCustomName) ...[
-                Icon(Icons.edit, size: 12, color: Theme.of(context).hintColor),
-                const SizedBox(width: 4),
-              ],
-              Expanded(
-                child: Text(
-                  '${Money.format(line.unitPriceMinor)} ${tr('register.each')}'
-                  '${line.discountMinor > 0 ? '  −${Money.format(line.discountMinor)}' : ''}',
-                ),
-              ),
-            ],
-          ),
-          // A renamed line keeps its catalog name visible underneath, so the
-          // cashier can still tell which product it actually is.
-          if (line.hasCustomName)
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
             Text(
-              line.internalName,
-              style: TextStyle(
-                fontSize: 12,
-                fontStyle: FontStyle.italic,
-                color: Theme.of(context).hintColor,
-              ),
-              maxLines: 1,
+              line.clerkName,
+              maxLines: 2,
               overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 13.5,
+                fontWeight: FontWeight.w500,
+                height: 1.25,
+              ),
             ),
-          Row(
-            children: [
-              IconButton(
-                icon: const Icon(Icons.remove_circle_outline),
-                onPressed: () => cart.setQty(line, line.qty - 1),
-              ),
-              Text('${line.qty}'),
-              IconButton(
-                icon: const Icon(Icons.add_circle_outline),
-                onPressed: () => cart.setQty(line, line.qty + 1),
-              ),
-              Expanded(
+            // A renamed line keeps its catalog name visible underneath, so the
+            // cashier can still tell which product it actually is.
+            if (line.hasCustomName)
+              Padding(
+                padding: const EdgeInsets.only(top: 1),
                 child: Text(
-                  Money.format(line.lineTotalMinor),
-                  textAlign: TextAlign.right,
-                  style: const TextStyle(fontWeight: FontWeight.bold),
+                  line.internalName,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontStyle: FontStyle.italic,
+                    color: theme.hintColor,
+                    height: 1.2,
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                 ),
               ),
-            ],
-          ),
-        ],
+            const SizedBox(height: 3),
+            Row(
+              children: [
+                if (overridden || line.hasCustomName) ...[
+                  Icon(Icons.edit, size: 12, color: theme.hintColor),
+                  const SizedBox(width: 3),
+                ],
+                Expanded(
+                  child: Text(
+                    '${Money.format(line.unitPriceMinor)} ${tr('register.each')}'
+                    '${line.discountMinor > 0 ? '  −${Money.format(line.discountMinor)}' : ''}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                IconButton(
+                  icon: const Icon(Icons.remove_circle_outline),
+                  iconSize: 18,
+                  padding: EdgeInsets.zero,
+                  constraints: stepperConstraints,
+                  style: stepperStyle,
+                  onPressed: () => cart.setQty(line, line.qty - 1),
+                ),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(minWidth: 20),
+                  child: Text(
+                    '${line.qty}',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.add_circle_outline),
+                  iconSize: 18,
+                  padding: EdgeInsets.zero,
+                  constraints: stepperConstraints,
+                  style: stepperStyle,
+                  onPressed: () => cart.setQty(line, line.qty + 1),
+                ),
+                const SizedBox(width: 8),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(minWidth: 68),
+                  child: Text(
+                    Money.format(line.lineTotalMinor),
+                    textAlign: TextAlign.right,
+                    style: const TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -1764,8 +2509,7 @@ class _CheckoutDialogState extends State<_CheckoutDialog> {
           if (applied > 0) {'method': 'cash', 'amountMinor': applied},
         ],
         totalMinor: total,
-        // A queued on-account order the server later rejects (e.g. credit
-        // limit) is silently dropped at flush — never queue a debt record.
+        // Verify credit limits live against the server before granting credit.
         queueWhenOffline: !onAccount,
         clientOrderId: _clientOrderId,
       );

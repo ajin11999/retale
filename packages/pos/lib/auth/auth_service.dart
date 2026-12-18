@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:jwt_decoder/jwt_decoder.dart';
 
 import '../graphql/graphql_service.dart';
@@ -19,7 +20,11 @@ class LoginOutcome {
 }
 
 /// Owns the auth lifecycle: login, 2FA, token refresh, logout.
-class AuthService {
+///
+/// Notifies listeners whenever authentication state changes (login, logout, or
+/// server-side `SESSION_INVALID`) so background services like `SyncService`
+/// can pause while signed out and resume once signed back in.
+class AuthService extends ChangeNotifier {
   AuthService._();
   static final AuthService instance = AuthService._();
 
@@ -60,7 +65,12 @@ class AuthService {
       return;
     }
     final token = _store.accessToken;
-    if (token == null) return;
+    if (token == null) {
+      if (_store.hasRefreshToken) {
+        await refresh();
+      }
+      return;
+    }
     final stale =
         JwtDecoder.isExpired(token) ||
         _expiresWithin(token, const Duration(seconds: 60));
@@ -130,6 +140,7 @@ class AuthService {
       // "cannot reach the server" inside whatever operation triggered it.
       if (e.code == 'SESSION_INVALID') {
         await _store.clear();
+        notifyListeners();
         onSessionExpired?.call();
       }
       rethrow;
@@ -138,9 +149,13 @@ class AuthService {
     }
   }
 
-  /// Revoke the session server-side and wipe local tokens.
+  /// Wipe local tokens immediately (never touching offline caches or queued
+  /// sales), notify listeners so background sync pauses right away, then
+  /// best-effort revoke the refresh token server-side.
   Future<void> logout() async {
     final refreshToken = _store.refreshToken;
+    await _store.clear();
+    notifyListeners();
     if (refreshToken != null) {
       try {
         await _gql.mutate(
@@ -148,10 +163,9 @@ class AuthService {
           variables: {'refreshToken': refreshToken},
         );
       } catch (_) {
-        // Logout is best-effort; clear locally regardless.
+        // Logout is best-effort; local tokens are already cleared.
       }
     }
-    await _store.clear();
   }
 
   Future<void> _persist(Map<String, dynamic> authPayload) async {
@@ -161,5 +175,6 @@ class AuthService {
       refreshExp: authPayload['refreshExpiresAt'] as String,
       authUser: AppUser.fromJson(authPayload['user'] as Map<String, dynamic>),
     );
+    notifyListeners();
   }
 }

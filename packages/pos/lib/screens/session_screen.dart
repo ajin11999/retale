@@ -8,6 +8,7 @@ import '../graphql/operations.dart';
 import '../models/money.dart';
 import '../models/pos.dart';
 import '../i18n/i18n_service.dart';
+import '../sync/sync_service.dart';
 import '../widgets/common.dart';
 import '../widgets/language_selector_button.dart';
 import 'register_screen.dart';
@@ -67,6 +68,29 @@ class _SessionGateState extends State<SessionGate> {
   }
 
   Future<void> _signOut() async {
+    final pending = SyncService.instance.pendingCount;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(tr('auth.confirmLogoutTitle')),
+        content: Text(
+          pending > 0
+              ? tr('auth.confirmLogoutWithQueued', {'count': pending})
+              : tr('auth.confirmLogoutBody'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(tr('common.cancel')),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(tr('common.logout')),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
     await AuthService.instance.logout();
     if (mounted) RouterScreen.goHome(context);
   }

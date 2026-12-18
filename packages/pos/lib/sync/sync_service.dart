@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../auth/auth_service.dart';
 import '../cache/order_queue.dart';
 import '../cache/product_cache.dart';
 import '../graphql/graphql_service.dart';
@@ -21,32 +22,82 @@ class SubmitResult {
 
 /// Coordinates the offline layer: warms the product cache, submits orders
 /// (queueing them when the API is unreachable) and flushes the queue.
+///
+/// Queued offline sales are NEVER wiped on logout, session expiry, or server
+/// errors — an order is only removed from [OrderQueue] after the server
+/// confirms `createPosOrder`.
 class SyncService extends ChangeNotifier {
-  SyncService._();
+  SyncService._() {
+    AuthService.instance.addListener(_onAuthChanged);
+  }
   static final SyncService instance = SyncService._();
 
   final _gql = GraphQLService.instance;
   final _cache = ProductCache.instance;
   final _queue = OrderQueue.instance;
 
+  static const _authStopCodes = {'UNAUTHENTICATED', 'SESSION_INVALID'};
+  static const _permissionStopCodes = {
+    'FORBIDDEN',
+    'TWO_FACTOR_SETUP_REQUIRED',
+  };
+
+  /// Returns true when the clerk is authenticated and allowed to flush queued
+  /// orders. Defaults to [AuthService.instance.isAuthenticated]; overridable in
+  /// tests.
+  bool Function() isAuthenticated = () => AuthService.instance.isAuthenticated;
+
+  /// Called if `flushQueue` receives `UNAUTHENTICATED` while still signed in
+  /// (e.g. client clock skew caused an access token to expire early). Defaults
+  /// to rotating the refresh token via [AuthService.instance.refresh].
+  Future<void> Function() onUnauthenticated = () async {
+    await AuthService.instance.refresh();
+  };
+
   bool _busy = false;
   bool get busy => _busy;
   int get pendingCount => _queue.length;
+  int get failedCount => _queue.failedCount;
+  List<QueuedOrder> get queuedOrders => _queue.all;
+  bool get isRetryTimerActive => _retryTimer != null;
 
   /// Background retry loop. Connectivity events are link-level only and on web
   /// (PWA) are unreliable — and orders are queued on *any* network failure,
   /// including the API being unreachable while the link stays up. So a link
   /// "return" event may never fire. This timer is the real safety net: while
-  /// orders are pending it keeps attempting a flush until the queue drains.
+  /// authenticated and orders are pending, it keeps attempting a flush until
+  /// the queue drains.
   Timer? _retryTimer;
   static const _retryInterval = Duration(seconds: 15);
 
-  /// Kick the background retry loop for orders restored from disk at startup.
-  /// Call once after [OrderQueue.load].
-  void start() => _scheduleRetries();
+  /// Kick the background retry loop for orders restored from disk at startup
+  /// (only when authenticated). Call once after [OrderQueue.load].
+  void start() {
+    if (isAuthenticated()) {
+      _scheduleRetries();
+    } else {
+      _stopRetries();
+    }
+  }
+
+  /// Stop the background retry loop without touching any queued orders.
+  void stop() => _stopRetries();
+
+  void _onAuthChanged() {
+    if (!isAuthenticated()) {
+      _stopRetries();
+      notifyListeners();
+      return;
+    }
+    notifyListeners();
+    if (!_queue.isEmpty) {
+      _scheduleRetries();
+      unawaited(flushQueue());
+    }
+  }
 
   void _scheduleRetries() {
-    if (_retryTimer != null || _queue.isEmpty) return;
+    if (_retryTimer != null || _queue.isEmpty || !isAuthenticated()) return;
     _retryTimer = Timer.periodic(_retryInterval, (_) => flushQueue());
   }
 
@@ -74,9 +125,8 @@ class SyncService extends ChangeNotifier {
   /// Submit a sale. Tries the API first; on a network failure the order is
   /// queued durably and [SubmitStatus.queued] is returned.
   ///
-  /// Pass [queueWhenOffline] false for on-account sales: a queued order the
-  /// server later rejects (e.g. credit limit) is silently dropped at flush,
-  /// which must never happen to a debt record — surface the failure instead.
+  /// Pass [queueWhenOffline] false for on-account sales so credit limits are
+  /// verified live against the server before granting credit.
   Future<SubmitResult> submitOrder({
     required String posSessionId,
     String? customerId,
@@ -129,14 +179,25 @@ class SyncService extends ChangeNotifier {
     }
   }
 
-  /// Attempt to submit every queued order. Stops at the first network error.
-  /// Returns the number successfully flushed.
+  /// Attempt to submit every queued order. Stops on network or auth errors.
+  /// Returns the number confirmed by the server.
+  ///
+  /// Queued orders are NEVER deleted on error — an order is only removed after
+  /// `createPosOrder` succeeds.
   Future<int> flushQueue() async {
     if (_queue.isEmpty || _busy) return 0;
+    if (!isAuthenticated()) {
+      _stopRetries();
+      return 0;
+    }
     _setBusy(true);
     var flushed = 0;
     try {
       for (final order in _queue.all) {
+        if (!isAuthenticated()) {
+          _stopRetries();
+          break;
+        }
         if (_inFlightLocalIds.contains(order.localId)) continue;
         _inFlightLocalIds.add(order.localId);
         try {
@@ -151,16 +212,52 @@ class SyncService extends ChangeNotifier {
           flushed++;
         } on GraphQLAppException catch (e) {
           if (e.isNetworkError) break; // still offline — try again later.
-          // Server rejected it (e.g. session closed): drop it so the queue
-          // is not stuck. A real app would surface this for manual review.
-          await _queue.remove(order);
+          if (_authStopCodes.contains(e.code)) {
+            // Signed out, session expired, or access token rejected: preserve
+            // every queued order. If we still have a refresh token (e.g. clock
+            // skew), try rotating once so the next retry has a fresh token.
+            if (e.code == 'UNAUTHENTICATED' && isAuthenticated()) {
+              try {
+                await onUnauthenticated();
+              } catch (_) {
+                // Keep all queued orders regardless of refresh outcome.
+              }
+            }
+            if (!isAuthenticated()) _stopRetries();
+            break;
+          }
+          if (_permissionStopCodes.contains(e.code)) {
+            // Current account cannot create POS orders (e.g. different user or
+            // pending 2FA setup). Keep the order and stop this pass.
+            await _queue.recordFailure(
+              order.localId,
+              error: e.message,
+              code: e.code,
+            );
+            break;
+          }
+          // Never erase a queued sale on server rejection (e.g. closed shift or
+          // transient server error). Record the reason and continue so later
+          // valid queued sales can still flush.
+          await _queue.recordFailure(
+            order.localId,
+            error: e.message,
+            code: e.code,
+          );
+        } catch (_) {
+          // Unexpected runtime/client error: preserve all queued orders.
+          break;
         } finally {
           _inFlightLocalIds.remove(order.localId);
         }
       }
     } finally {
       _setBusy(false);
-      if (_queue.isEmpty) _stopRetries();
+      if (_queue.isEmpty || !isAuthenticated()) {
+        _stopRetries();
+      } else {
+        _scheduleRetries();
+      }
       notifyListeners();
     }
     return flushed;
