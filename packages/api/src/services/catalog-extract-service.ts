@@ -16,7 +16,7 @@
 // - LLM_REJECTED    — provider answered 4xx/5xx (bad key, quota, ...).
 // - PROCESSING_FAILED — provider answered but the JSON didn't validate.
 
-import { completeChat, parseAgentJson, type Agent, type ChatPart } from "./agent-service.ts";
+import { agentForTask, checkAgentHealth, completeChat, parseAgentJson, WorkflowError, type Agent, type ChatPart } from "./agent-service.ts";
 import { env } from "../lib/env.ts";
 import { isMoney } from "../lib/money.ts";
 
@@ -178,11 +178,19 @@ export async function extractTaskCatalog(agent: Agent, parts: ChatPart[], notes:
 
 /**
  * Liveness probe for the Settings page: `GET {base}/models` with the key.
- * Returns true when the endpoint answers 2xx. Never throws — false means
- * "unreachable or misconfigured", and the Extraction path will report the
- * precise code when actually used.
+ * Checks the assigned `vendor_pricelist_extraction` server agent first,
+ * falling back to legacy `LLM_*` environment variables when no agent is
+ * assigned. Returns true when the endpoint answers 2xx. Never throws.
  */
 export async function checkLlmHealth(): Promise<boolean> {
+  try {
+    const agent = await agentForTask("vendor_pricelist_extraction");
+    return await checkAgentHealth(agent);
+  } catch (error) {
+    if (!(error instanceof WorkflowError) || error.code !== "AGENT_NOT_CONFIGURED") {
+      return false;
+    }
+  }
   try {
     const { baseUrl, apiKey } = config();
     const ctrl = new AbortController();
@@ -190,8 +198,10 @@ export async function checkLlmHealth(): Promise<boolean> {
     try {
       const res = await fetch(`${baseUrl}/models`, {
         headers: { authorization: `Bearer ${apiKey}` },
+        redirect: "error",
         signal: ctrl.signal,
       });
+      await res.body?.cancel();
       return res.ok;
     } finally {
       clearTimeout(timer);

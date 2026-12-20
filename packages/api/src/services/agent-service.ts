@@ -103,16 +103,98 @@ function requiresVision(task: AgentTask): boolean {
   return task === "invoice_extraction" || task === "vendor_pricelist_extraction";
 }
 
+export function normalizeApiKey(raw: string | null | undefined): string | undefined {
+  if (raw == null) return undefined;
+  const apiKey = raw.trim();
+  if (!apiKey) {
+    throw new WorkflowError("INVALID_INPUT", "Enter a valid API key without spaces or line breaks.");
+  }
+  if (/^bearer\s+/i.test(apiKey)) {
+    throw new WorkflowError("INVALID_INPUT", "Enter the raw API key without a Bearer prefix.");
+  }
+  if ((apiKey.startsWith('"') && apiKey.endsWith('"')) || (apiKey.startsWith("'") && apiKey.endsWith("'"))) {
+    throw new WorkflowError("INVALID_INPUT", "Enter the raw API key without surrounding quotes.");
+  }
+  if (!/^[!-~]{1,4096}$/.test(apiKey)) {
+    throw new WorkflowError("INVALID_INPUT", "Enter a valid API key without spaces or line breaks.");
+  }
+  return apiKey;
+}
+
+function redactProviderDetail(value: string): string {
+  return value
+    .replace(/-----BEGIN [^-\n]+-----[\s\S]*?-----END [^-\n]+-----/g, "[redacted]")
+    .replace(/\b(?:authorization\s*:\s*)?bearer\s+\S+/gi, "[redacted]")
+    .replace(/\b(?:sk-[^\s,;:'"()]+|(?:ghp|github_pat|xox[baprs])_[^\s,;:'"()]+)\b/gi, "[redacted]")
+    .replace(/\b(?:api[-_ ]?key|token|secret|password)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, "[redacted]")
+    .replace(/\bhttps?:\/\/[^\s<>)]+/gi, "[redacted URL]")
+    .replace(/\b[^\s@<>]+@[^\s@<>]+\.[a-z]{2,}\b/gi, "[redacted email]")
+    .replace(/\b[a-zA-Z0-9_-]{32,}\b/g, "[redacted]")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function formatUpstreamRejection(status: number, body: string): string {
+  let detail = "";
+  const trimmed = body.slice(0, 4096).trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as {
+        error?: { code?: unknown; type?: unknown; message?: unknown } | string;
+        message?: unknown;
+        detail?: unknown;
+      };
+      const err = parsed.error;
+      const parts: string[] = [];
+      if (err && typeof err === "object") {
+        if (typeof err.code === "string" && err.code.trim()) parts.push(err.code.trim());
+        else if (typeof err.type === "string" && err.type.trim()) parts.push(err.type.trim());
+        if (typeof err.message === "string" && err.message.trim()) parts.push(err.message.trim());
+      } else if (typeof err === "string" && err.trim()) {
+        parts.push(err.trim());
+      } else if (typeof parsed.message === "string" && parsed.message.trim()) {
+        parts.push(parsed.message.trim());
+      } else if (typeof parsed.detail === "string" && parsed.detail.trim()) {
+        parts.push(parsed.detail.trim());
+      }
+      detail = redactProviderDetail(parts.join(": ")).slice(0, 180);
+    } catch {
+      // Ignore malformed or truncated JSON and fall back to the HTTP status message.
+    }
+  }
+  return detail
+    ? `The agent returned HTTP ${status} (${detail}). Check the model and credential.`
+    : `The agent returned HTTP ${status}. Check the model and credential.`;
+}
+
+async function readBoundedBody(response: Response, maxBytes = 4096): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return "";
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      const slice = value.byteLength > maxBytes - total ? value.subarray(0, maxBytes - total) : value;
+      chunks.push(slice);
+      total += slice.byteLength;
+    }
+  } catch {
+    return "";
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
 export async function saveAgent(input: AgentInput) {
   if (!agentApiKinds.includes(input.apiKind) || (!input.vision && !input.text)) {
     throw new WorkflowError("INVALID_INPUT", "Choose an API kind and at least one capability.");
   }
   const baseUrl = normalizeUrl(boundedText(input.baseUrl, "API base URL", 500));
   const reference = input.credentialRef?.trim();
-  const apiKey = input.apiKey?.trim();
-  if (input.apiKey != null && (!apiKey || !/^[!-~]{1,4096}$/.test(apiKey))) {
-    throw new WorkflowError("INVALID_INPUT", "Enter a valid API key without spaces or line breaks.");
-  }
+  const apiKey = normalizeApiKey(input.apiKey);
   if (apiKey && reference) {
     throw new WorkflowError("INVALID_INPUT", "Choose either a stored API key or a server credential reference.");
   }
@@ -233,8 +315,8 @@ export async function completeChat(
       throw unreachable();
     }
     if (!response.ok) {
-      await response.body?.cancel();
-      throw new WorkflowError("AGENT_REJECTED", `The agent returned HTTP ${response.status}. Check the model and credential.`);
+      const body = await readBoundedBody(response);
+      throw new WorkflowError("AGENT_REJECTED", formatUpstreamRejection(response.status, body));
     }
     const payload = await response.json().catch(() => null) as {
       choices?: { message?: { content?: unknown } }[];
@@ -251,6 +333,32 @@ export async function completeChat(
   } finally {
     clearTimeout(timer);
     if (abort) signal?.removeEventListener("abort", abort);
+  }
+}
+
+export async function checkAgentHealth(agent: Agent): Promise<boolean> {
+  let base: string;
+  let key: string;
+  try {
+    base = normalizeUrl(agent.baseUrl);
+    key = agentCredential(agent, base);
+  } catch {
+    return false;
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 10_000);
+  try {
+    const res = await fetch(`${base}/models`, {
+      headers: { authorization: `Bearer ${key}` },
+      redirect: "error",
+      signal: ctrl.signal,
+    });
+    await res.body?.cancel();
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
   }
 }
 

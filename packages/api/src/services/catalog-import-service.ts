@@ -108,17 +108,23 @@ export function parseCatalogCsv(text: string, enforceLimit = false): IncomingCat
     }
     return -1;
   };
+  const codeHeaders = ["code", "vendorcode", "vendor_code", "sku", "part", "kode", "kode_barang", "part_number", "part_no"];
+  const nameHeaders = ["name", "nama", "product", "item", "description", "jenis_produk", "nama_produk", "produk", "nama_barang", "barang"];
+  const unitHeaders = ["unit", "unittext", "unit_text", "uom", "satuan", "kemasan", "pack"];
+  const priceHeaders = ["price", "priceminor", "harga", "cost", "harga_satuan", "harga_stn", "harga_unit", "unit_price", "harga_pcs"];
+  const moqHeaders = ["moq", "min", "minimum"];
+  const noteHeaders = ["note", "notes", "remark", "keterangan", "catatan"];
   // Headerless fallback: assume code,name,unit,price,moq,note column order.
   const hasHeader = header.some((h) =>
-    ["code", "vendorcode", "vendor_code", "sku", "name", "price", "harga"].includes(h),
+    codeHeaders.includes(h) || nameHeaders.includes(h) || priceHeaders.includes(h),
   );
   const data = hasHeader ? rows.slice(1) : rows;
-  const ci = hasHeader ? idx(["code", "vendorcode", "vendor_code", "sku", "part"]) : 0;
-  const ni = hasHeader ? idx(["name", "nama", "product", "item", "description"]) : 1;
-  const ui = hasHeader ? idx(["unit", "unittext", "uom", "satuan"]) : 2;
-  const pi = hasHeader ? idx(["price", "priceminor", "harga", "cost"]) : 3;
-  const mi = hasHeader ? idx(["moq", "min", "minimum"]) : 4;
-  const ti = hasHeader ? idx(["note", "notes", "remark", "keterangan"]) : 5;
+  const ci = hasHeader ? idx(codeHeaders) : 0;
+  const ni = hasHeader ? idx(nameHeaders) : 1;
+  const ui = hasHeader ? idx(unitHeaders) : 2;
+  const pi = hasHeader ? idx(priceHeaders) : 3;
+  const mi = hasHeader ? idx(moqHeaders) : 4;
+  const ti = hasHeader ? idx(noteHeaders) : 5;
 
   const incoming = data
     .map((cols) => normalizeIncoming({
