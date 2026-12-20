@@ -197,6 +197,65 @@ test("vendor catalog lookup queries applied pricelist items and filters by code,
   await expect(invoke("find_vendor_catalog_items", { vendorId: "vendor-a", vendorCode: "   " }, client)).rejects.toThrow("vendor part number");
 });
 
+test("save_vendor_catalog_items and link_vendor_catalog_item write approved catalog changes directly without server AI", async () => {
+  const calls: Array<{ name: string; variables: Record<string, unknown> }> = [];
+  const sampleItem = {
+    id: "cat-1", vendorId: "vendor-a", vendorCode: "JB-01", name: "JB Veloz Matic 10W30",
+    unitText: "botol 800ML (dus 12)", priceMinor: 63067, moq: 12, leadTimeDays: null,
+    validFrom: "2026-12-20", validTo: null, isActive: true, mappedVariantId: null,
+    note: "Promo: Free 2 JBF", lastSeenAt: "2026-12-20T00:00:00.000Z", archivedAt: null,
+    updatedAt: "2026-12-20T00:00:00.000Z", isStale: false,
+  };
+  const client = mockClient((name, variables, operation) => {
+    calls.push({ name, variables });
+    if (name === "CastVerifyVendorCatalogItems") {
+      expect(operation).toBe("query");
+      return { catalogItems: [{ id: "cat-1" }, { id: "cat-2" }] };
+    }
+    expect(operation).toBe("mutation");
+    if (name === "CastCreateCatalogItem") return { createCatalogItem: { ...sampleItem, id: "cat-new", name: String(variables.name) } };
+    if (name === "CastUpdateCatalogItem") return { updateCatalogItem: { ...sampleItem, note: String(variables.note) } };
+    if (name === "CastSetCatalogItemArchived") return { setCatalogItemArchived: { ...sampleItem, id: String(variables.id), archivedAt: "2026-12-20T00:00:00.000Z" } };
+    if (name === "CastLinkCatalogItem") return { linkCatalogItem: { ...sampleItem, mappedVariantId: String(variables.variantId) } };
+    if (name === "CastUnlinkCatalogItem") return { unlinkCatalogItem: { ...sampleItem, mappedVariantId: null } };
+    throw new Error(`Unexpected operation: ${name}`);
+  });
+
+  const saved = await invoke("save_vendor_catalog_items", {
+    vendorId: "vendor-a",
+    creates: [{ name: "JB Garde 15W50", priceMinor: 56033, unitText: "botol 800ML (dus 12)", moq: 12, validFrom: "2026-12-20", note: "Poin" }],
+    updates: [{ id: "cat-1", note: "Promo: Free 2 JBF" }],
+    archives: [{ id: "cat-2", archived: true }],
+  }, client);
+  expect(saved).toMatchObject({
+    vendorId: "vendor-a",
+    counts: { created: 1, updated: 1, archived: 1 },
+    created: [{ id: "cat-new", name: "JB Garde 15W50" }],
+    updated: [{ id: "cat-1", note: "Promo: Free 2 JBF" }],
+    archived: [{ id: "cat-2", archivedAt: "2026-12-20T00:00:00.000Z" }],
+  });
+
+  // Cross-vendor guard rejects updates/archives targeting items not owned by vendorId before any write.
+  await expect(invoke("save_vendor_catalog_items", {
+    vendorId: "vendor-a",
+    updates: [{ id: "cat-other-vendor", priceMinor: 1000 }],
+  }, client)).rejects.toThrow("not found under vendor vendor-a");
+
+  // Validation rejects empty batches and negative prices.
+  await expect(invoke("save_vendor_catalog_items", { vendorId: "vendor-a" }, client)).rejects.toThrow("at least one");
+  await expect(invoke("save_vendor_catalog_items", {
+    vendorId: "vendor-a",
+    creates: [{ name: "Bad", priceMinor: -1 }],
+  }, client)).rejects.toThrow("Invalid input");
+
+  // Link and unlink catalog items cleanly.
+  expect(await invoke("link_vendor_catalog_item", { id: "cat-1", variantId: "var-1" }, client))
+    .toMatchObject({ id: "cat-1", mappedVariantId: "var-1" });
+  expect(await invoke("link_vendor_catalog_item", { id: "cat-1", variantId: null }, client))
+    .toMatchObject({ id: "cat-1", mappedVariantId: null });
+  expect(calls.map((c) => c.name)).toContain("CastCreateCatalogItem");
+});
+
 test("uploads original staged bytes for workbook and multiple invoice files with vendor text", async () => {
   const client = mockClient((name) => name === "CastReview" ? { catalogTask: task } : { review: invoice },
     async (path, form) => {

@@ -18,7 +18,7 @@ Copy the public `retale-root.crt` from the Retale server to the root of this che
 
 ### Sign in and start Cast
 
-Run the commands for your shell from the repository root. Use your Retale username, password, and authenticator code if prompted. Set the model base URL and model ID to your existing API profile. Both bundled clients use the Responses API with function calling. The model key pays for the client’s model calls. Retale uses its assigned server-side agents for document extraction and RFQ drafting.
+Run the commands for your shell from the repository root. Use your Retale username, password, and authenticator code if prompted. Set the model base URL and model ID to your existing API profile. Both bundled clients use the Responses API with function calling. The model key pays for the client’s model calls, and all document extraction, pricelist review, invoice reconciliation, and RFQ drafting happen locally in your third-party agent without depending on Retale's server-side AI agents.
 
 **Windows PowerShell**
 
@@ -76,7 +76,7 @@ bun --no-env-file launch.ts codex --dev-model
 - Use `find_requisitions` and `get_requisition` to verify the exact requisition line and outstanding quantity. `find_purchase_variants` can check the catalog or an exact vendor part code (using the existing vendor mapping permission), and `find_vendor_catalog_items` reads a vendor's applied pricelist items and whole-IDR prices before drafting or editing RFQs.
 - Purchasing lookups show active guidance with its supplier, affected variants, evidence and date. Use `get_purchasing_guidance` with the matched variant IDs and intended vendor before preparing a PO. Buyers with purchase edit permission can add, correct or retire guidance on the console product page.
 - To check an invoice, attach the original in chat and give the RFQ number or PO ID if you have it. You can also paste the invoice text. Cast compares every billed line with the current RFQ and any identified PO, flags differences first, and asks about unclear items. For example, it will flag four packs of four plugs billed against four pieces requested, even if the invoice adds up. Review the proposed lines and costs in chat before approving a PO change.
-- For pricelist imports, place the original file in `attachments/` or set `RETALE_CAST_ATTACHMENTS_DIR` before starting the client. Ask for source cells, corrections or an earlier revision in chat, then approve the exact saved revision.
+- For pricelist imports, attach or paste the original CSV, Excel workbook, PDF, or photo directly in chat (or place it in `attachments/`). Your third-party agent reads it locally, reconciles every row against `find_vendor_catalog_items` (including archived items), presents the exact changes for approval, and writes approved creates/updates/archives directly via `save_vendor_catalog_items` (and `link_vendor_catalog_item` for variant links) without using Retale's server-side AI agent.
 - For application changes, Cast presents the diff and dev test results in chat for your approval before deployment.
 
 ## Other clients

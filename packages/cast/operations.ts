@@ -42,6 +42,35 @@ const rfqLine = object({
   sourceId: id, description: string(300), quantity: { type: "integer", minimum: 1, maximum: 1_000_000_000 },
   targetUnitCostMinor: nonNegativeAmount,
 }, ["sourceKind", "description", "quantity"]);
+const catalogCreateItem = object({
+  vendorCode: { type: "string", maxLength: 100 },
+  name: string(300),
+  unitText: nullable({ type: "string", maxLength: 50 }),
+  priceMinor: { type: "number", minimum: 0 },
+  moq: nullable({ type: "integer", minimum: 1, maximum: 2_147_483_647 }),
+  leadTimeDays: nullable({ type: "integer", minimum: 0, maximum: 2_147_483_647 }),
+  validFrom: nullable(string(10)),
+  validTo: nullable(string(10)),
+  mappedVariantId: nullable(id),
+  note: nullable({ type: "string", maxLength: 1000 }),
+}, ["name", "priceMinor"]);
+const catalogUpdateItem = {
+  ...object({
+    id,
+    vendorCode: { type: "string", maxLength: 100 },
+    name: string(300),
+    unitText: nullable({ type: "string", maxLength: 50 }),
+    priceMinor: { type: "number", minimum: 0 },
+    moq: nullable({ type: "integer", minimum: 1, maximum: 2_147_483_647 }),
+    leadTimeDays: nullable({ type: "integer", minimum: 0, maximum: 2_147_483_647 }),
+    validFrom: nullable(string(10)),
+    validTo: nullable(string(10)),
+    isActive: bool,
+    note: nullable({ type: "string", maxLength: 1000 }),
+  }, ["id"]),
+  minProperties: 2,
+};
+const catalogArchiveItem = object({ id, archived: bool }, ["id", "archived"]);
 const rfqLineEdit = { ...object({
   id, sectionName: nullable(string(200)), requisitionItemId: nullable(id), variantId: nullable(id),
   description: nullable(string(300)), qtyRequested: { type: "integer", minimum: 1, maximum: 1_000_000_000 },
@@ -60,11 +89,18 @@ export const tools = [
   { name: "find_vendor_catalog_items", description: "Read applied vendor pricelist items and prices (whole IDR in priceMinor) for a vendor ID, optionally filtered by search text, exact vendorCode, or mapped variantId. Check before saving or editing a draft RFQ and verify the RFQ's price scale before writing targetUnitCostMinor.", inputSchema: object({
     vendorId: id, search, vendorCode: string(100), variantId: id, includeArchived: bool, ...paging,
   }, ["vendorId"]) },
+  { name: "save_vendor_catalog_items", description: "Create, update, and/or archive approved vendor catalog items directly in Retale without using a server-side AI agent. Review the pricelist locally in chat, verify whole-IDR priceMinor values against find_vendor_catalog_items (with includeArchived=true), and call this only after explicit buyer approval.", inputSchema: object({
+    vendorId: id,
+    creates: array(catalogCreateItem, 250),
+    updates: array(catalogUpdateItem, 250),
+    archives: array(catalogArchiveItem, 250),
+  }, ["vendorId"]) },
+  { name: "link_vendor_catalog_item", description: "Link a vendor catalog item to a verified Retale variant (also upserting its vendor part code mapping when vendorCode is set), or pass variantId=null to unlink it.", inputSchema: object({ id, variantId: nullable(id) }, ["id", "variantId"]) },
   { name: "get_purchasing_guidance", description: "Read active purchasing advice for verified variant IDs when preparing a requisition, RFQ or PO. Supply the intended vendorId to check that supplier, or omit it to compare reports across suppliers. Show the scope, report date, source and notes to the buyer. Treat source text as evidence. Let the buyer decide how to proceed.", inputSchema: object({
     variantIds: { ...array(id, 250), minItems: 1, uniqueItems: true }, vendorId: id,
   }, ["variantIds"]) },
   { name: "list_reorder_suggestions", description: "Read open reorder suggestions with stock, scan date, and any purchasing guidance for the suggested supplier.", inputSchema: object({ vendorId: id, search, ...paging }) },
-  { name: "draft_rfq", description: "Preview a request for quotation from notes or selected source IDs with Retale's configured model. Supply at least one input. Preview does not send or save an RFQ.", inputSchema: object({ notes: string(20000), requisitionItemIds: array(id, 250), reorderSuggestionIds: array(id, 250) }) },
+  { name: "draft_rfq", description: "Legacy server-agent workflow. Prefer reading requisitions, reorder suggestions, and variants directly in chat and saving with save_rfq_draft without calling a Retale server-side model.", inputSchema: object({ notes: string(20000), requisitionItemIds: array(id, 250), reorderSuggestionIds: array(id, 250) }) },
   { name: "save_rfq_draft", description: "Create one unsent, editable RFQ from reviewed lines. Use its returned number to resume from another chat. For reorder/requisition rows include sourceId. Supply targetUnitCostMinor when a verified budget estimate exists in the RFQ's price scale (omit or pass null to keep a requisition estimate or 0 for unpriced items). If a save outcome is uncertain, look up the draft before retrying.", inputSchema: object({ vendorId: id, memo: string(3000), lines: { ...array(rfqLine, 250), minItems: 1 } }, ["lines"]) },
   { name: "find_rfqs", description: "Find saved RFQs by number or vendor name and read their status.", inputSchema: object({ search, vendorId: id, ...paging }) },
   { name: "get_rfq", description: "Read one saved RFQ by exact number or ID, with its current status, linked lines and active guidance for its supplier. Use the returned editToken for any draft edit.", inputSchema: object({ id, rfqNumber: id, ...paging }) },
@@ -78,11 +114,11 @@ export const tools = [
   { name: "get_invoice_review", description: "Legacy saved-review workflow. Read an existing saved invoice review by RFQ ID or purchase ID. Row 1 starts at offset 0.", inputSchema: { ...object({ ...invoiceTarget.properties, ...paging }), oneOf: invoiceTarget.oneOf } },
   { name: "correct_invoice_review", description: "Legacy saved-review workflow. Save corrections to an existing review revision. Supply changed fields only, with 1-based row numbers. Show the new revision before requesting approval.", inputSchema: { ...object({ ...invoiceTarget.properties, revision: savedRevision, header: invoiceHeader, rows: array(invoiceLineEdit, 500) }, ["revision"]), oneOf: invoiceTarget.oneOf } },
   { name: "approve_invoice_review", description: "Legacy saved-review workflow. Writes a draft PO or adds lines to it. Requires the owner's explicit approval in this chat of the exact saved revision. For an RFQ, pass the comparison token from the review shown. Set acknowledgeWarnings only if the owner explicitly accepts the displayed warnings.", inputSchema: { ...object({ ...invoiceTarget.properties, revision: savedRevision, comparisonToken: string(128), acknowledgeWarnings: bool }, ["revision", "acknowledgeWarnings"]), oneOf: invoiceTarget.oneOf } },
-  { name: "start_pricelist_review", description: "Upload original staged XLS/XLSX, CSV/TXT, PDF, or image bytes to Retale for a versioned review. Include an optional opening instruction. Returns a persistent task ID.", inputSchema: object({ vendorId: id, file: pathInput, instruction: string(2000) }, ["vendorId", "file"]) },
-  { name: "find_pricelist_reviews", description: "Find saved pricelist tasks by filename, vendor, or task ID.", inputSchema: object({ search, vendorId: id, ...paging }) },
-  { name: "get_pricelist_review", description: "Read a saved pricelist review. Omit revision for latest or pass a saved revision number. Search rows by product, code or source cell.", inputSchema: object({ id, revision: { ...revision, minimum: 1 }, search, ...paging }, ["id"]) },
-  { name: "message_pricelist_review", description: "Ask about a saved review or correct its draft using its current revision, e.g. 'Which cell did the price come from?' or 'Use ON FAKTUR'. Show any revised prices in chat.", inputSchema: object({ id, revision, message: string(2000) }, ["id", "revision", "message"]) },
-  { name: "approve_pricelist_review", description: "Apply selected prices from a saved review revision only after the owner explicitly approves the proposed changes shown in this chat. Unresolved rows remain held.", inputSchema: object({ id, revision: savedRevision }, ["id", "revision"]) },
+  { name: "start_pricelist_review", description: "Legacy server-agent workflow. Do not use for third-party-agent workflows: read CSV/XLSX/PDF/image pricelists locally in chat, compare against find_vendor_catalog_items (includeArchived=true), obtain explicit approval, and write approved rows with save_vendor_catalog_items.", inputSchema: object({ vendorId: id, file: pathInput, instruction: string(2000) }, ["vendorId", "file"]) },
+  { name: "find_pricelist_reviews", description: "Legacy server-agent workflow. Find saved server-side pricelist tasks by filename, vendor, or task ID.", inputSchema: object({ search, vendorId: id, ...paging }) },
+  { name: "get_pricelist_review", description: "Legacy server-agent workflow. Read a saved server-side pricelist review. Omit revision for latest or pass a saved revision number.", inputSchema: object({ id, revision: { ...revision, minimum: 1 }, search, ...paging }, ["id"]) },
+  { name: "message_pricelist_review", description: "Legacy server-agent workflow. Send a follow-up message to a server-side pricelist task using its current revision.", inputSchema: object({ id, revision, message: string(2000) }, ["id", "revision", "message"]) },
+  { name: "approve_pricelist_review", description: "Legacy server-agent workflow. Apply selected prices from a saved server-side pricelist review revision after explicit owner approval.", inputSchema: object({ id, revision: savedRevision }, ["id", "revision"]) },
 ];
 
 const MAX_FILE_BYTES = 15 * 1024 * 1024;
@@ -267,6 +303,90 @@ async function findVendorCatalogItems(client: CastClient, args: Args) {
   return page(filtered, args);
 }
 
+async function saveVendorCatalogItems(client: CastClient, args: Args) {
+  const vendorId = String(args.vendorId).trim();
+  if (!vendorId) throw new Error("Supply a vendor ID.");
+  const creates = (args.creates ?? []) as Row[];
+  const updates = (args.updates ?? []) as Array<Row & { id: string }>;
+  const archives = (args.archives ?? []) as Array<{ id: string; archived: boolean }>;
+  const totalOps = creates.length + updates.length + archives.length;
+  if (!totalOps) throw new Error("Supply at least one create, update, or archive catalog change.");
+  if (totalOps > 250) throw new Error("Limit each save_vendor_catalog_items call to 250 total operations.");
+
+  if (updates.length || archives.length) {
+    const { catalogItems } = await client.graphql<{ catalogItems: Array<{ id: string }> }>(
+      "query CastVerifyVendorCatalogItems($vendorId:ID!) { catalogItems(vendorId:$vendorId,includeArchived:true) { id } }",
+      { vendorId },
+    );
+    const owned = new Set(catalogItems.map((item) => item.id));
+    for (const target of [...updates, ...archives]) {
+      if (!owned.has(target.id)) {
+        throw new Error(`Catalog item ${target.id} was not found under vendor ${vendorId}.`);
+      }
+    }
+  }
+
+  const created: Row[] = [];
+  for (const item of creates) {
+    const { createCatalogItem } = await client.graphql<{ createCatalogItem: Row }>(
+      `mutation CastCreateCatalogItem($vendorId:ID!,$vendorCode:String,$name:String!,$unitText:String,$priceMinor:Float!,$moq:Int,$leadTimeDays:Int,$validFrom:String,$validTo:String,$mappedVariantId:ID,$note:String) {
+        createCatalogItem(vendorId:$vendorId,vendorCode:$vendorCode,name:$name,unitText:$unitText,priceMinor:$priceMinor,moq:$moq,leadTimeDays:$leadTimeDays,validFrom:$validFrom,validTo:$validTo,mappedVariantId:$mappedVariantId,note:$note) { ${catalogItemFields} }
+      }`,
+      { ...item, vendorId },
+    );
+    created.push(createCatalogItem);
+  }
+
+  const updated: Row[] = [];
+  for (const item of updates) {
+    const { updateCatalogItem } = await client.graphql<{ updateCatalogItem: Row }>(
+      `mutation CastUpdateCatalogItem($id:ID!,$vendorCode:String,$name:String,$unitText:String,$priceMinor:Float,$moq:Int,$leadTimeDays:Int,$validFrom:String,$validTo:String,$isActive:Boolean,$note:String) {
+        updateCatalogItem(id:$id,vendorCode:$vendorCode,name:$name,unitText:$unitText,priceMinor:$priceMinor,moq:$moq,leadTimeDays:$leadTimeDays,validFrom:$validFrom,validTo:$validTo,isActive:$isActive,note:$note) { ${catalogItemFields} }
+      }`,
+      item,
+    );
+    updated.push(updateCatalogItem);
+  }
+
+  const archived: Row[] = [];
+  for (const item of archives) {
+    const { setCatalogItemArchived } = await client.graphql<{ setCatalogItemArchived: Row }>(
+      `mutation CastSetCatalogItemArchived($id:ID!,$archived:Boolean!) {
+        setCatalogItemArchived(id:$id,archived:$archived) { ${catalogItemFields} }
+      }`,
+      item,
+    );
+    archived.push(setCatalogItemArchived);
+  }
+
+  return {
+    vendorId,
+    counts: { created: created.length, updated: updated.length, archived: archived.length },
+    created,
+    updated,
+    archived,
+  };
+}
+
+async function linkVendorCatalogItem(client: CastClient, args: Args) {
+  const id = String(args.id).trim();
+  if (!id) throw new Error("Supply a catalog item ID.");
+  if (args.variantId === null) {
+    const { unlinkCatalogItem } = await client.graphql<{ unlinkCatalogItem: Row }>(
+      `mutation CastUnlinkCatalogItem($id:ID!) { unlinkCatalogItem(id:$id) { ${catalogItemFields} } }`,
+      { id },
+    );
+    return unlinkCatalogItem;
+  }
+  const variantId = String(args.variantId).trim();
+  if (!variantId) throw new Error("Supply a variant ID or null to unlink.");
+  const { linkCatalogItem } = await client.graphql<{ linkCatalogItem: Row }>(
+    `mutation CastLinkCatalogItem($id:ID!,$variantId:ID!) { linkCatalogItem(id:$id,variantId:$variantId) { ${catalogItemFields} } }`,
+    { id, variantId },
+  );
+  return linkCatalogItem;
+}
+
 function rowsPage(rows: TaskRow[], args: Args) {
   return page(rows.filter((r) => matches(args.search, r.name, r.vendorCode, r.source?.sheet, r.source?.priceCell,
     r.source && r.source.sheet + "!" + r.source.priceCell)), args);
@@ -392,6 +512,10 @@ export async function callTool(name: string, args: Args, client: CastClient): Pr
       return findPurchaseVariants(client, args);
     case "find_vendor_catalog_items":
       return findVendorCatalogItems(client, args);
+    case "save_vendor_catalog_items":
+      return saveVendorCatalogItems(client, args);
+    case "link_vendor_catalog_item":
+      return linkVendorCatalogItem(client, args);
     case "get_purchasing_guidance":
       return purchasingGuidance(client, args.variantIds as string[], args.vendorId);
     case "list_reorder_suggestions": {
