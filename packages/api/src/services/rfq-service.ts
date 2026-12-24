@@ -62,6 +62,7 @@ type DraftEdit = {
   dueDate?: string | null;
   termsAndConditions?: string | null;
   lines?: DraftLineEdit[] | null;
+  removeLineIds?: string[] | null;
 };
 
 async function loadRfq(id: string, executor: typeof db | RfqTransaction = db): Promise<Rfq> {
@@ -94,9 +95,13 @@ export async function getRfqSnapshot(id: string) {
 
 export async function editDraft(input: DraftEdit) {
   const lines = input.lines ?? [];
+  const removeLineIds = input.removeLineIds ?? [];
   const { id, editToken, vendorId, memo, dueDate, termsAndConditions } = input;
-  if (lines.length > 250 || (!lines.length && [vendorId, memo, dueDate, termsAndConditions].every(value => value === undefined))) {
-    throw new RfqError("INVALID_INPUT", "Supply header changes or up to 250 line edits.");
+  if (
+    lines.length + removeLineIds.length > 250 ||
+    (!lines.length && !removeLineIds.length && [vendorId, memo, dueDate, termsAndConditions].every(value => value === undefined))
+  ) {
+    throw new RfqError("INVALID_INPUT", "Supply header changes or up to 250 line edits/removals.");
   }
   if ([memo, termsAndConditions].some(value => (value?.length ?? 0) > 3000)) {
     throw new RfqError("INVALID_INPUT", "Limit the memo and terms to 3,000 characters each.");
@@ -131,7 +136,24 @@ export async function editDraft(input: DraftEdit) {
       ...(termsAndConditions !== undefined && { termsAndConditions: termsAndConditions?.trim() || null }),
     };
     if (Object.keys(patch).length) await tx.update(requestForQuotations).set(patch).where(eq(requestForQuotations.id, id));
-    if (lines.length) await editDraftLines(id, lines, current.rfq, tx);
+    let remainingItems = current.rfq.items;
+    if (removeLineIds.length) {
+      const existingIds = new Set(current.rfq.items.map(item => item.id));
+      const editLineIds = new Set(lines.map(edit => edit.id).filter((lineId): lineId is string => lineId != null));
+      const removeSet = new Set<string>();
+      for (const removeId of removeLineIds) {
+        if (!existingIds.has(removeId) || removeSet.has(removeId)) {
+          throw new RfqError("INVALID_INPUT", "Use a line ID from this RFQ at most once when removing lines.");
+        }
+        if (editLineIds.has(removeId)) {
+          throw new RfqError("INVALID_INPUT", "A line cannot be both edited and removed in the same request.");
+        }
+        removeSet.add(removeId);
+      }
+      await tx.delete(rfqItems).where(and(eq(rfqItems.rfqId, id), inArray(rfqItems.id, [...removeSet])));
+      remainingItems = current.rfq.items.filter(item => !removeSet.has(item.id));
+    }
+    if (lines.length) await editDraftLines(id, lines, { ...current.rfq, items: remainingItems }, tx);
     return snapshotRfq(await loadRfq(id, tx), tx);
   });
 }

@@ -18,5 +18,5 @@ export const load: PageLoad = async (event) => {
     policy: CachePolicy.NetworkOnly,
   });
 
-  return { ...detail, ...refs };
+  return { ...detail, ...refs, canReadVendorCodes };
 };

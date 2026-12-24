@@ -9,6 +9,7 @@ import { orderItems, orders } from "../db/schema/orders.ts";
 import { pointsOfSale, posSessions } from "../db/schema/pos.ts";
 import { vendorLedger, vendors } from "../db/schema/vendors.ts";
 import { db } from "../lib/db.ts";
+import { roundMoney } from "../lib/money.ts";
 
 const MS_PER_DAY = 86_400_000;
 
@@ -311,17 +312,25 @@ export interface AgingReport {
  * One ledger row for aging: `createdAt` drives FIFO payment application (oldest
  * charge paid first); `ageAt` is the timestamp the charge is bucketed by — its
  * due date for AP, or simply `createdAt` where there are no terms.
+ *
+ * When `isReversal` is set alongside a `refKey` (e.g. a `refund_credit`
+ * cancelling a `purchase_delivery`), the negative amount cancels positive
+ * charges sharing the same `refKey` first so cancelled or repriced deliveries
+ * do not consume older invoices during FIFO allocation.
  */
 interface AgingEntry {
   amountMinor: number;
   createdAt: Date;
   ageAt: Date;
+  refKey?: string | null;
+  isReversal?: boolean;
 }
 
 /**
- * Age the outstanding balance of one party's ledger. Credits (negative
- * amounts) consume the oldest charges first; each still-unpaid charge is
- * bucketed by how many days past its `ageAt` it is.
+ * Age the outstanding balance of one party's ledger. Targeted reversals cancel
+ * matching `refKey` charges first; remaining credits (negative amounts) consume
+ * the oldest charges first; each still-unpaid charge is bucketed by how many
+ * days past its `ageAt` it is.
  */
 function ageLedger(
   entries: AgingEntry[],
@@ -330,16 +339,36 @@ function ageLedger(
   const charges = entries
     .filter((e) => e.amountMinor > 0)
     .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
-    .map((e) => ({ remaining: e.amountMinor, at: e.ageAt.getTime() }));
-  let credit = entries
-    .filter((e) => e.amountMinor < 0)
-    .reduce((s, e) => s - e.amountMinor, 0);
+    .map((e) => ({
+      remaining: roundMoney(e.amountMinor),
+      at: e.ageAt.getTime(),
+      refKey: e.refKey ?? null,
+    }));
+
+  let credit = 0;
+  for (const e of entries) {
+    if (e.amountMinor >= 0) continue;
+    let amount = roundMoney(-e.amountMinor);
+    if (e.isReversal && e.refKey) {
+      for (const charge of charges) {
+        if (amount <= 0) break;
+        if (charge.refKey !== e.refKey || charge.remaining <= 0) continue;
+        const applied = Math.min(amount, charge.remaining);
+        charge.remaining = roundMoney(charge.remaining - applied);
+        amount = roundMoney(amount - applied);
+      }
+    }
+    if (amount > 0) {
+      credit = roundMoney(credit + amount);
+    }
+  }
 
   for (const charge of charges) {
     if (credit <= 0) break;
+    if (charge.remaining <= 0) continue;
     const applied = Math.min(credit, charge.remaining);
-    charge.remaining -= applied;
-    credit -= applied;
+    charge.remaining = roundMoney(charge.remaining - applied);
+    credit = roundMoney(credit - applied);
   }
 
   const row = {
@@ -352,19 +381,24 @@ function ageLedger(
   for (const charge of charges) {
     if (charge.remaining <= 0) continue;
     const ageDays = (now - charge.at) / MS_PER_DAY;
-    row.balanceMinor += charge.remaining;
-    if (ageDays <= 30) row.bucket0_30 += charge.remaining;
-    else if (ageDays <= 60) row.bucket31_60 += charge.remaining;
-    else if (ageDays <= 90) row.bucket61_90 += charge.remaining;
-    else row.bucket90plus += charge.remaining;
+    row.balanceMinor = roundMoney(row.balanceMinor + charge.remaining);
+    if (ageDays <= 30) row.bucket0_30 = roundMoney(row.bucket0_30 + charge.remaining);
+    else if (ageDays <= 60) row.bucket31_60 = roundMoney(row.bucket31_60 + charge.remaining);
+    else if (ageDays <= 90) row.bucket61_90 = roundMoney(row.bucket61_90 + charge.remaining);
+    else row.bucket90plus = roundMoney(row.bucket90plus + charge.remaining);
   }
   // Credit left after settling every charge is an unapplied credit — the party
   // overpaid or holds store credit. Surface it as a negative current-bucket
   // balance so these accounts aren't silently dropped from the report.
   if (credit > 0) {
-    row.balanceMinor -= credit;
-    row.bucket0_30 -= credit;
+    row.balanceMinor = roundMoney(row.balanceMinor - credit);
+    row.bucket0_30 = roundMoney(row.bucket0_30 - credit);
   }
+  row.balanceMinor = row.balanceMinor || 0;
+  row.bucket0_30 = row.bucket0_30 || 0;
+  row.bucket31_60 = row.bucket31_60 || 0;
+  row.bucket61_90 = row.bucket61_90 || 0;
+  row.bucket90plus = row.bucket90plus || 0;
   return row.balanceMinor !== 0 ? row : null;
 }
 
@@ -382,7 +416,7 @@ function buildAging(
   return {
     asOf: new Date(asOfTimestamp).toISOString(),
     rows,
-    totalBalanceMinor: rows.reduce((s, r) => s + r.balanceMinor, 0),
+    totalBalanceMinor: roundMoney(rows.reduce((s, r) => s + r.balanceMinor, 0)) || 0,
   };
 }
 
@@ -439,7 +473,10 @@ export async function apAgingReport(range?: DateRange): Promise<AgingReport> {
     .select({
       vendorId: vendorLedger.vendorId,
       name: vendors.name,
+      type: vendorLedger.type,
       amountMinor: vendorLedger.amountMinor,
+      refType: vendorLedger.refType,
+      refId: vendorLedger.refId,
       createdAt: vendorLedger.createdAt,
       dueDate: vendorLedger.dueDate,
     })
@@ -450,11 +487,17 @@ export async function apAgingReport(range?: DateRange): Promise<AgingReport> {
   const parties = new Map<string, { name: string; entries: AgingEntry[] }>();
   for (const r of rows) {
     const p = parties.get(r.vendorId) ?? { name: r.name, entries: [] };
+    const refKey = r.refType && r.refId ? `${r.refType}:${r.refId}` : null;
     // Bucket by due date when the charge has terms; else by when incurred.
     p.entries.push({
       amountMinor: r.amountMinor,
       createdAt: r.createdAt,
       ageAt: r.dueDate ? new Date(`${r.dueDate}T00:00:00.000`) : r.createdAt,
+      refKey,
+      isReversal:
+        r.type === "refund_credit" &&
+        r.refType === "purchase_delivery" &&
+        r.refId !== null,
     });
     parties.set(r.vendorId, p);
   }

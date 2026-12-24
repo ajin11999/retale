@@ -81,6 +81,8 @@ export const typeDefs = /* GraphQL */ `
     dueDate: String
     termsAndConditions: String
     lines: [RfqDraftLineEdit!]
+    "Line IDs to remove atomically from this draft."
+    removeLineIds: [ID!]
   }
 
   input ImportRfqItemInput {

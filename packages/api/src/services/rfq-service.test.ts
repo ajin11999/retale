@@ -466,6 +466,55 @@ describe("Draft RFQ targetUnitCostMinor estimates", () => {
     expect(afterRejected.rfq.items[0]!.qtyRequested).toBe(4);
   });
 
+  test("editDraft removes lines atomically with removeLineIds and rejects invalid or conflicting removals", async () => {
+    const userId = await seedUser();
+    const vendorId = await seedVendor();
+    const rfq = await rfqService.createRfq({ date: "2026-12-24", vendorId, createdByUserId: userId });
+    const l1 = await rfqService.createItem({ rfqId: rfq.id, description: "Keep", qtyRequested: 2, targetUnitCostMinor: 10 });
+    const l2 = await rfqService.createItem({ rfqId: rfq.id, description: "Remove A", qtyRequested: 3, targetUnitCostMinor: 20 });
+    const l3 = await rfqService.createItem({ rfqId: rfq.id, description: "Remove B", qtyRequested: 4, targetUnitCostMinor: 30 });
+
+    const snap0 = await rfqService.getRfqSnapshot(rfq.id);
+
+    // Reject editing and removing the same line atomically.
+    await expect(rfqService.editDraft({
+      id: rfq.id,
+      editToken: snap0.editToken,
+      lines: [{ id: l2.id, qtyRequested: 5 }],
+      removeLineIds: [l2.id],
+    })).rejects.toThrow("both edited and removed");
+
+    // Reject unknown line IDs atomically.
+    await expect(rfqService.editDraft({
+      id: rfq.id,
+      editToken: snap0.editToken,
+      removeLineIds: ["nonexistent-line"],
+    })).rejects.toThrow("at most once");
+
+    // Remove l2 and l3 while updating l1 and appending a new line in one atomic edit.
+    const snap1 = await rfqService.editDraft({
+      id: rfq.id,
+      editToken: snap0.editToken,
+      removeLineIds: [l2.id, l3.id],
+      lines: [
+        { id: l1.id, qtyRequested: 5 },
+        { description: "Added C", qtyRequested: 1, targetUnitCostMinor: 50 },
+      ],
+    });
+    expect(snap1.rfq.items.map((i) => [i.description, i.qtyRequested, i.targetUnitCostMinor])).toEqual([
+      ["Keep", 5, 10],
+      ["Added C", 1, 50],
+    ]);
+
+    // Removing lines alone (without header or line edits) also succeeds.
+    const snap2 = await rfqService.editDraft({
+      id: rfq.id,
+      editToken: snap1.editToken,
+      removeLineIds: [snap1.rfq.items[1]!.id],
+    });
+    expect(snap2.rfq.items.map((i) => i.description)).toEqual(["Keep"]);
+  });
+
   test("saveAiRfq saves explicit targetUnitCostMinor across notes, reorder, and requisition lines with validation", async () => {
     const userId = await seedUser();
     const vendorId = await seedVendor();

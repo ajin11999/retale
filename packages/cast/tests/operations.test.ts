@@ -477,3 +477,129 @@ test("lookup permission errors are reported instead of falling back to weaker ma
   await expect(invoke("find_purchase_variants", { search: "NGK" }, client)).rejects.toThrow("product.edit");
   await expect(invoke("find_vendor_catalog_items", { vendorId: "vendor-a" }, client)).rejects.toThrow("vendor.catalog.manage");
 });
+
+test("AP, ledger, purchase list, stock, forecast, and sales tools query valid schema and page results", async () => {
+  const client = mockClient((name, variables, operation) => {
+    expect(operation).toBe("query");
+    switch (name) {
+      case "CastApAging":
+        return { apAgingReport: { asOf: "2026-12-24T00:00:00.000Z", totalBalanceMinor: 27040, rows: [{ partyId: "v1", partyName: "Tara", balanceMinor: 17040, bucket0_30: 13360, bucket31_60: 3680, bucket61_90: 0, bucket90plus: 0 }] } };
+      case "CastVendorLedger":
+        return variables.vendorId === "v1"
+          ? {
+            vendor: { id: "v1", name: "Tara", balanceMinor: 17040, paymentTermsDays: 60, aliases: [] },
+            vendorLedger: [
+              { id: "e1", type: "payment", amountMinor: -20000, createdAt: "2026-12-23T16:43:19.000Z" },
+              { id: "e2", type: "purchase_on_account", amountMinor: 13360, dueDate: "2027-01-19", createdAt: "2026-11-20T04:35:17.000Z" },
+            ],
+          }
+          : { vendor: null, vendorLedger: [] };
+      case "CastPurchases":
+        return { purchases: [
+          { id: "po-1", vendorId: "v1", snapshotVendorName: "PT Brilliant", date: "2026-12-23", sourceDocument: "DY26120031", status: "open", totalInvoiceCost: 5019.75 },
+          { id: "po-2", vendorId: "v1", snapshotVendorName: "PT Brilliant", date: "2026-11-23", sourceDocument: "DY26110042", status: "complete", totalInvoiceCost: 6070.5 },
+        ] };
+      case "CastVariantStock":
+        return {
+          variantStock: [{ id: "sl-1", locationId: "loc-1", qty: 3 }, { id: "sl-2", locationId: null, qty: -1 }],
+          variantStockMovements: [{ id: "sm-1", type: "sale", qtyDelta: -1, unitCost: 33.75, refType: "order", createdAt: "2026-12-23T10:00:00.000Z" }],
+        };
+      case "CastReorderForecast":
+        return { reorderForecast: [
+          { variantId: "var-1", productId: "p1", productName: "Brake Shoe KPH", sku: "SKU-1", currentQty: 3, velocityPerDay: 0.23, status: "order_now" },
+          { variantId: "var-2", productId: "p2", productName: "Oil Filter", sku: "SKU-2", currentQty: 20, velocityPerDay: 0.01, status: "ok" },
+        ] };
+      case "CastVariantSales":
+        return { variantSalesReport: [
+          { variantId: "var-1", productName: "Brake Shoe KPH", variantLabel: "HGP", sku: "SKU-1", qtySold: 8, revenueMinor: 354, costMinor: 310.8 },
+          { variantId: "var-2", productName: "Motul 510 2T 1L", variantLabel: null, sku: "SKU-2", qtySold: 2, revenueMinor: 290, costMinor: 268 },
+        ] };
+      default:
+        throw new Error(`Unexpected query: ${name}`);
+    }
+  });
+
+  expect(await invoke("get_ap_aging", {}, client)).toMatchObject({ totalBalanceMinor: 27040, rows: [{ partyId: "v1" }] });
+  expect(await invoke("get_vendor_ledger", { vendorId: "v1", limit: 1 }, client)).toMatchObject({
+    vendor: { id: "v1", paymentTermsDays: 60 },
+    entries: { total: 2, nextOffset: 1, items: [{ id: "e1" }] },
+  });
+  expect(await invoke("get_vendor_ledger", { vendorId: "missing" }, client)).toBeNull();
+  expect(await invoke("find_purchases", { vendorId: "v1", search: "dy2612" }, client)).toMatchObject({
+    total: 1, items: [{ id: "po-1", sourceDocument: "DY26120031" }],
+  });
+  expect(await invoke("get_variant_stock", { variantId: "var-1", movementsLimit: 5 }, client)).toMatchObject({
+    variantId: "var-1", totalQty: 2, locations: [{ id: "sl-1", qty: 3 }, { id: "sl-2", qty: -1 }],
+  });
+  expect(await invoke("get_reorder_forecast", { status: "order_now", search: "kph" }, client)).toMatchObject({
+    total: 1, items: [{ variantId: "var-1", status: "order_now" }],
+  });
+  expect(await invoke("get_variant_sales_report", { periodStart: "2026-09-24", periodEnd: "2026-12-23", search: "motul" }, client)).toMatchObject({
+    total: 1, items: [{ variantId: "var-2", qtySold: 2 }],
+  });
+});
+
+test("draft RFQ line removal, draft deletion, vendor code mapping, variant creation, and guarded PO booking", async () => {
+  const seen: string[] = [];
+  const client = mockClient((name, variables, operation) => {
+    seen.push(name);
+    switch (name) {
+      case "CastEditRfq":
+        expect(operation).toBe("mutation");
+        expect(variables.input).toEqual({ id: rfq.id, editToken, removeLineIds: ["line-old"] });
+        return { editRfqDraft: { editToken: "c".repeat(64), rfq: { ...rfq, status: "draft", items: [] } } };
+      case "CastDeleteRfqDraft":
+        expect(operation).toBe("mutation");
+        expect(variables).toEqual({ id: rfq.id });
+        return { deleteRfq: true };
+      case "CastVariantCodesForCheck":
+        return { codesForVariant: [{ id: "vc-1", vendorId: "v1", code: "OLD", isPreferred: true }] };
+      case "CastSetVendorVariantCode":
+        expect(variables).toEqual({ vendorId: "v1", variantId: "var-1", code: "5060", isPreferred: true });
+        return { setVendorVariantCode: { id: "vc-1", vendorId: "v1", variantId: "var-1", code: "5060", isPreferred: true } };
+      case "CastAddVariant":
+        expect(variables).toEqual({ productId: "prod-1", variant: { label: "6203 2RS", unit: "piece", qtyDecimals: 0, priceMinor: 25, costMinor: 18.75 } });
+        return { addVariant: { id: "var-new", productId: "prod-1", sku: "SKU-NEW", label: "6203 2RS", unit: "piece", qtyDecimals: 0, priceMinor: 25, costMinor: 18.75 } };
+      case "CastCheckDuplicatePurchase":
+        return { purchases: [{ id: "po-existing", sourceDocument: "DY26110042" }] };
+      case "CastCreatePurchase":
+        return { createPurchase: { id: "po-new" } };
+      case "CastCreatePurchaseItems":
+        expect(variables.purchaseId).toBe("po-new");
+        return { createPurchaseItems: [{ id: "item-1" }] };
+      case "CastMarkPurchasePaid":
+        expect(variables).toEqual({ purchaseId: "po-new", vendorId: "v1", amountMinor: 506.25, note: "Paid upfront" });
+        return { markPurchasePaid: { id: "po-new", paidAt: "2026-12-24T05:00:00.000Z", paidAmountMinor: 506.25 } };
+      case "CastPurchaseOrder":
+        return { purchase: { id: "po-new", vendorId: "v1", sourceDocument: "DY26120031", status: "open", paidAmountMinor: 506.25, totalInvoiceCost: 506.25, items: [{ id: "item-1", variantId: "var-1", qtyOrdered: 15, unitCostMinor: 33.75 }] } };
+      default:
+        throw new Error(`Unexpected operation: ${name}`);
+    }
+  });
+
+  expect(await invoke("edit_rfq_draft", { id: rfq.id, editToken, removeLineIds: ["line-old"] }, client)).toMatchObject({
+    items: { total: 0, items: [] },
+  });
+  expect(await invoke("delete_rfq_draft", { id: rfq.id }, client)).toEqual({ id: rfq.id, deleted: true });
+  // Preserves existing isPreferred=true when omitted.
+  expect(await invoke("set_vendor_variant_code", { vendorId: "v1", variantId: "var-1", code: "5060" }, client)).toMatchObject({
+    code: "5060", isPreferred: true,
+  });
+  expect(await invoke("create_product_variant", {
+    productId: "prod-1", label: "6203 2RS", unit: "piece", qtyDecimals: 0, priceMinor: 25, costMinor: 18.75,
+  }, client)).toMatchObject({ id: "var-new", priceMinor: 25 });
+
+  // Duplicate sourceDocument guard blocks re-booking an existing invoice.
+  await expect(invoke("save_purchase_order", {
+    vendorId: "v1", date: "2026-11-23", sourceDocument: " dy26110042 ",
+    lines: [{ variantId: "var-1", qtyOrdered: 1, unitCostMinor: 33.75 }],
+  }, client)).rejects.toThrow("already exists");
+
+  // Clean PO booking creates PO, adds items, records payment, and reads back.
+  expect(await invoke("save_purchase_order", {
+    vendorId: "v1", date: "2026-12-23", sourceDocument: "DY26120031",
+    lines: [{ variantId: "var-1", qtyOrdered: 15, baseCostMinor: 45, discount: "25", unitCostMinor: 33.75 }],
+    markPaidAmountMinor: 506.25, paymentNote: "Paid upfront",
+  }, client)).toMatchObject({ id: "po-new", paidAmountMinor: 506.25, totalInvoiceCost: 506.25, items: { total: 1 } });
+  expect(seen).toContain("CastMarkPurchasePaid");
+});

@@ -224,6 +224,50 @@ describe("apAgingReport", () => {
     expect(report.rows[0]?.bucket0_30).toBe(30000);
     expect(report.rows[0]?.bucket31_60).toBe(0);
   });
+
+  test("nets delivery refund_credit against its own delivery instead of older invoices", async () => {
+    const vendorId = ulid();
+    const cancelledDeliveryId = ulid();
+    const rebookedDeliveryId = ulid();
+    await db.insert(vendors).values({ id: vendorId, name: "Tara Reversal Co" });
+    const futureDue = new Date(Date.now() + 25 * 86_400_000).toISOString().slice(0, 10);
+    await db.insert(vendorLedger).values([
+      // Older invoice: 82 days ago (61-90d bucket)
+      { id: ulid(), vendorId, type: "purchase_on_account", amountMinor: 10570, refType: "purchase_delivery", refId: ulid(), createdAt: daysAgo(82) },
+      // Mid invoice: 53 days ago (31-60d bucket)
+      { id: ulid(), vendorId, type: "purchase_on_account", amountMinor: 13110, refType: "purchase_delivery", refId: ulid(), createdAt: daysAgo(53) },
+      // Newer delivery booked 34 days ago then cancelled the same day
+      { id: ulid(), vendorId, type: "purchase_on_account", amountMinor: 13360, refType: "purchase_delivery", refId: cancelledDeliveryId, createdAt: daysAgo(34) },
+      { id: ulid(), vendorId, type: "refund_credit", amountMinor: -13360, refType: "purchase_delivery", refId: cancelledDeliveryId, createdAt: daysAgo(34), note: "delivery cancelled" },
+      // Rebooked delivery with future due date (0-30d bucket)
+      { id: ulid(), vendorId, type: "purchase_on_account", amountMinor: 13360, refType: "purchase_delivery", refId: rebookedDeliveryId, createdAt: daysAgo(33), dueDate: futureDue },
+    ]);
+
+    const report = await apAgingReport();
+    expect(report.rows).toHaveLength(1);
+    const row = report.rows[0]!;
+    expect(row.balanceMinor).toBe(37040);
+    expect(row.bucket61_90).toBe(10570);
+    expect(row.bucket31_60).toBe(13110);
+    expect(row.bucket0_30).toBe(13360);
+  });
+
+  test("omits settled vendors when decimal arithmetic would otherwise leave floating-point dust", async () => {
+    const vendorId = ulid();
+    await db.insert(vendors).values({ id: vendorId, name: "Decimal Settled Vendor" });
+    await db.insert(vendorLedger).values([
+      { id: ulid(), vendorId, type: "purchase_on_account", amountMinor: 4124.72, createdAt: daysAgo(40) },
+      { id: ulid(), vendorId, type: "purchase_on_account", amountMinor: 5561.51, createdAt: daysAgo(30) },
+      { id: ulid(), vendorId, type: "purchase_on_account", amountMinor: 6702.43, createdAt: daysAgo(20) },
+      { id: ulid(), vendorId, type: "payment", amountMinor: -4124.72, createdAt: daysAgo(15) },
+      { id: ulid(), vendorId, type: "payment", amountMinor: -5561.51, createdAt: daysAgo(10) },
+      { id: ulid(), vendorId, type: "payment", amountMinor: -6702.43, createdAt: daysAgo(5) },
+    ]);
+
+    const report = await apAgingReport();
+    expect(report.rows).toHaveLength(0);
+    expect(report.totalBalanceMinor).toBe(0);
+  });
 });
 
 describe("sessionVariantSales", () => {

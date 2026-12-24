@@ -71,6 +71,18 @@ const catalogUpdateItem = {
   minProperties: 2,
 };
 const catalogArchiveItem = object({ id, archived: bool }, ["id", "archived"]);
+const dateString = { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$" };
+const purchaseLineInput = object({
+  sectionId: nullable(id),
+  requisitionItemId: nullable(id),
+  variantId: nullable(id),
+  description: nullable(string(300)),
+  qtyOrdered: { type: "number", exclusiveMinimum: 0, maximum: 1_000_000_000 },
+  baseCostMinor: nonNegativeAmount,
+  discount: nullable({ type: "string", maxLength: 100 }),
+  taxPct: nullable({ type: "integer", minimum: 0, maximum: 100 }),
+  unitCostMinor: { type: "number", minimum: 0, maximum: 1_000_000_000_000 },
+}, ["qtyOrdered", "unitCostMinor"]);
 const rfqLineEdit = { ...object({
   id, sectionName: nullable(string(200)), requisitionItemId: nullable(id), variantId: nullable(id),
   description: nullable(string(300)), qtyRequested: { type: "integer", minimum: 1, maximum: 1_000_000_000 },
@@ -79,6 +91,58 @@ const rfqLineEdit = { ...object({
 
 export const tools = [
   { name: "find_vendors", description: "Find active Retale vendors by name or ID.", inputSchema: object({ search, ...paging }) },
+  { name: "get_ap_aging", description: "Read accounts-payable aging across all vendors with non-zero balances (0-30, 31-60, 61-90, 90+ days). Delivery refund credits net against their own delivery before FIFO payment allocation.", inputSchema: object({ periodStart: dateString, periodEnd: dateString }) },
+  { name: "get_vendor_ledger", description: "Read a vendor's profile (balance, payment terms, aliases, notes) and paged AP ledger entries.", inputSchema: object({ vendorId: id, ...paging }, ["vendorId"]) },
+  { name: "find_purchases", description: "List saved purchase orders filtered by vendor, status, or search text (date, sourceDocument, memo, vendor name). Use to check for existing invoices before booking a PO or to inspect unpaid orders.", inputSchema: object({
+    vendorId: id,
+    status: { type: "string", enum: ["open", "complete", "cancelled"] },
+    search,
+    includeCancelled: bool,
+    ...paging,
+  }) },
+  { name: "get_variant_stock", description: "Read on-hand stock across locations and recent stock movements (sales, purchase receipts, adjustments) for a verified variant ID.", inputSchema: object({
+    variantId: id,
+    movementsLimit: { type: "integer", minimum: 1, maximum: 100 },
+  }, ["variantId"]) },
+  { name: "get_reorder_forecast", description: "Read demand velocity and days-of-cover forecast rows, optionally filtered by search text or reorder status.", inputSchema: object({
+    search,
+    status: { type: "string", enum: ["order_now", "order_soon", "ok", "insufficient_data"] },
+    windowDays: { type: "integer", minimum: 1, maximum: 365 },
+    recentWindowDays: { type: "integer", minimum: 1, maximum: 365 },
+    soonHorizonDays: { type: "integer", minimum: 1, maximum: 365 },
+    ...paging,
+  }) },
+  { name: "get_variant_sales_report", description: "Read per-variant units sold, gross revenue, and COGS over a date range (YYYY-MM-DD), optionally filtered by search text.", inputSchema: object({
+    periodStart: dateString,
+    periodEnd: dateString,
+    search,
+    ...paging,
+  }, ["periodStart", "periodEnd"]) },
+  { name: "set_vendor_variant_code", description: "Save an approved vendor part-number mapping for a verified vendorId and variantId. Preserves the existing isPreferred setting when omitted.", inputSchema: object({
+    vendorId: id,
+    variantId: id,
+    code: string(100),
+    isPreferred: bool,
+  }, ["vendorId", "variantId", "code"]) },
+  { name: "create_product_variant", description: "Create an approved new variant under an existing product ID. Verify price scale (priceMinor / costMinor) before calling.", inputSchema: object({
+    productId: id,
+    sku: string(100),
+    barcode: string(100),
+    label: string(300),
+    unit: { type: "string", enum: ["piece", "g", "ml", "mm"] },
+    qtyDecimals: { type: "integer", minimum: 0, maximum: 4 },
+    priceMinor: { type: "number", minimum: 0, maximum: 1_000_000_000_000 },
+    costMinor: { type: "number", minimum: 0, maximum: 1_000_000_000_000 },
+  }, ["productId", "priceMinor"]) },
+  { name: "save_purchase_order", description: "Create an approved purchase order with line items (and optional upfront payment recording) after explicit buyer approval in chat. Checks for duplicate sourceDocument on the same vendor before creating and reads the saved PO back.", inputSchema: object({
+    vendorId: id,
+    date: dateString,
+    sourceDocument: string(200),
+    memo: string(3000),
+    lines: { ...array(purchaseLineInput, 250), minItems: 1 },
+    markPaidAmountMinor: { type: "number", exclusiveMinimum: 0, maximum: 1_000_000_000_000 },
+    paymentNote: string(500),
+  }, ["vendorId", "date", "lines"]) },
   { name: "find_requisitions", description: "Find existing purchase requisitions by name or ID, including cancelled records. Exact matches come first; use the total exact-match count before choosing a target.", inputSchema: object({ search, ...paging }, ["search"]) },
   { name: "get_requisition", description: "Read one purchase requisition by exact ID, with sections, paged quantities, and active purchasing guidance for the returned variants.", inputSchema: object({ id, ...paging }, ["id"]) },
   { name: "find_purchase_variants", description: "Read variant candidates by SKU, label, or product text, or check an exact vendor part number for a known vendor ID. Returns active purchasing guidance. Supply vendorId to check advice for that supplier. Review multiple matches.", inputSchema: {
@@ -105,11 +169,14 @@ export const tools = [
   { name: "find_rfqs", description: "Find saved RFQs by number or vendor name and read their status.", inputSchema: object({ search, vendorId: id, ...paging }) },
   { name: "get_rfq", description: "Read one saved RFQ by exact number or ID, with its current status, linked lines and active guidance for its supplier. Use the returned editToken for any draft edit.", inputSchema: object({ id, rfqNumber: id, ...paging }) },
   { name: "get_purchase_order", description: "Read the current PO by exact ID, including the purchaseId from get_rfq. Compare ordered quantities and prices with the RFQ and original invoice in chat. Follow items.nextOffset through every line and check the revision and any unsent changes.", inputSchema: object({ id, ...paging }, ["id"]) },
-  { name: "edit_rfq_draft", description: "Save header and line changes together to a current draft RFQ. Get its saved ID and editToken from get_rfq first. Use a saved line ID to edit or omit it to append; use sectionName to select or append a brand section. Can set targetUnitCostMinor (budget estimate; omit to preserve existing, null or 0 to clear). Preserve untouched values and links. If Retale reports a conflict, reopen and review before retrying. This tool cannot set quotedUnitCostMinor (supplier quotes) or status.", inputSchema: object({
+  { name: "edit_rfq_draft", description: "Save header changes, line edits/appends, and/or line removals together atomically to a current draft RFQ. Get its saved ID and editToken from get_rfq first. Use a saved line ID to edit or omit it to append; pass removeLineIds to delete draft lines atomically; use sectionName to select or append a brand section. Can set targetUnitCostMinor (budget estimate; omit to preserve existing, null or 0 to clear). Preserve untouched values and links. If Retale reports a conflict, reopen and review before retrying. This tool cannot set quotedUnitCostMinor (supplier quotes) or status.", inputSchema: object({
     id, editToken: { type: "string", pattern: "^[a-f0-9]{64}$" },
     vendorId: nullable(id), memo: nullable(string(3000)), dueDate: nullable(string(10)), termsAndConditions: nullable(string(3000)),
-    lines: array(rfqLineEdit, 250), ...paging,
+    lines: array(rfqLineEdit, 250),
+    removeLineIds: { ...array(id, 250), uniqueItems: true },
+    ...paging,
   }, ["id", "editToken"]) },
+  { name: "delete_rfq_draft", description: "Delete an unsent draft RFQ (draftOnly=true). Refuses to delete sent, received, or awarded RFQs or any RFQ linked to a purchase or applied invoice review.", inputSchema: object({ id }, ["id"]) },
   { name: "review_invoice", description: "Legacy saved-review workflow. This tool uploads sources to Retale for extraction. For an invoice attached in chat, read it locally, reconcile every line with get_rfq and any identified PO via get_purchase_order, and report discrepancies before asking for approval. For a legacy append, supply the current revision and append=true.", inputSchema: object({ rfqId: id, text: string(50000), files: array(pathInput, 10), format: string(100), revision: { ...revision, minimum: 1 }, append: { type: "boolean" } }, ["rfqId"]) },
   { name: "get_invoice_review", description: "Legacy saved-review workflow. Read an existing saved invoice review by RFQ ID or purchase ID. Row 1 starts at offset 0.", inputSchema: { ...object({ ...invoiceTarget.properties, ...paging }), oneOf: invoiceTarget.oneOf } },
   { name: "correct_invoice_review", description: "Legacy saved-review workflow. Save corrections to an existing review revision. Supply changed fields only, with 1-based row numbers. Show the new revision before requesting approval.", inputSchema: { ...object({ ...invoiceTarget.properties, revision: savedRevision, header: invoiceHeader, rows: array(invoiceLineEdit, 500) }, ["revision"]), oneOf: invoiceTarget.oneOf } },
@@ -489,25 +556,208 @@ async function messagePricelist(client: CastClient, id: unknown, revision: unkno
   return taskOutput(task, {});
 }
 
+async function readPurchaseOrder(client: CastClient, id: string, args: Args) {
+  const { purchase } = await client.graphql<{ purchase: (Row & { items: Row[] }) | null }>(
+    `query CastPurchaseOrder($id:ID!) { purchase(id:$id) {
+      id rfqId vendorId snapshotVendorName date sourceDocument memo status revision lastSentAt hasUnsentChanges paidAt paidAmountMinor totalInvoiceCost
+      sections { id name sortOrder }
+      items { id sectionId requisitionItemId variantId description qtyOrdered qtyDelivered baseCostMinor discount taxPct unitCostMinor sortOrder }
+    } }`, { id });
+  return purchase && { ...purchase, items: page(purchase.items, args) };
+}
+
+async function getVendorLedger(client: CastClient, args: Args) {
+  const vendorId = String(args.vendorId).trim();
+  if (!vendorId) throw new Error("Supply a vendor ID.");
+  const { vendor, vendorLedger } = await client.graphql<{ vendor: Row | null; vendorLedger: Row[] }>(
+    `query CastVendorLedger($vendorId:ID!,$ledgerLimit:Int) {
+      vendor(id:$vendorId) { id name legalName kind notes leadTimeDays paymentTermsDays balanceMinor archivedAt aliases { id name } }
+      vendorLedger(vendorId:$vendorId,limit:$ledgerLimit) { id type amountMinor refType refId dueDate note createdAt }
+    }`,
+    { vendorId, ledgerLimit: 500 },
+  );
+  if (!vendor) return null;
+  return { vendor, entries: page(vendorLedger, args) };
+}
+
+async function setVendorVariantCode(client: CastClient, args: Args) {
+  const vendorId = String(args.vendorId).trim();
+  const variantId = String(args.variantId).trim();
+  const code = String(args.code).trim();
+  if (!vendorId || !variantId || !code) throw new Error("Supply vendorId, variantId, and code.");
+  let isPreferred = args.isPreferred as boolean | undefined;
+  if (isPreferred === undefined) {
+    const { codesForVariant } = await client.graphql<{ codesForVariant: Array<{ vendorId: string; isPreferred: boolean }> }>(
+      "query CastVariantCodesForCheck($variantId:ID!) { codesForVariant(variantId:$variantId) { id vendorId code isPreferred } }",
+      { variantId },
+    );
+    isPreferred = codesForVariant.find((row) => row.vendorId === vendorId)?.isPreferred ?? false;
+  }
+  const { setVendorVariantCode: saved } = await client.graphql<{ setVendorVariantCode: Row }>(
+    `mutation CastSetVendorVariantCode($vendorId:ID!,$variantId:ID!,$code:String!,$isPreferred:Boolean) {
+      setVendorVariantCode(vendorId:$vendorId,variantId:$variantId,code:$code,isPreferred:$isPreferred) {
+        id vendorId variantId code isPreferred
+      }
+    }`,
+    { vendorId, variantId, code, isPreferred },
+  );
+  return saved;
+}
+
+async function savePurchaseOrder(client: CastClient, args: Args) {
+  const vendorId = String(args.vendorId).trim();
+  const date = String(args.date).trim();
+  const sourceDocument = typeof args.sourceDocument === "string" ? args.sourceDocument.trim() : "";
+  const memo = typeof args.memo === "string" ? args.memo.trim() : "";
+  const lines = (args.lines ?? []) as Row[];
+  if (!vendorId) throw new Error("Supply a vendor ID.");
+  if (!lines.length) throw new Error("Supply at least one purchase order line.");
+
+  if (sourceDocument) {
+    const { purchases } = await client.graphql<{ purchases: Array<{ id: string; sourceDocument: string | null }> }>(
+      "query CastCheckDuplicatePurchase($vendorId:ID) { purchases(vendorId:$vendorId,includeCancelled:false) { id sourceDocument } }",
+      { vendorId },
+    );
+    const needle = normalizedName(sourceDocument);
+    const duplicate = purchases.find((row) => row.sourceDocument && normalizedName(row.sourceDocument) === needle);
+    if (duplicate) {
+      throw new Error(`Purchase order ${duplicate.id} already exists for sourceDocument "${sourceDocument}" under vendor ${vendorId}.`);
+    }
+  }
+
+  const { createPurchase } = await client.graphql<{ createPurchase: { id: string } }>(
+    `mutation CastCreatePurchase($vendorId:ID,$date:String!,$sourceDocument:String,$memo:String) {
+      createPurchase(vendorId:$vendorId,date:$date,sourceDocument:$sourceDocument,memo:$memo) { id }
+    }`,
+    { vendorId, date, sourceDocument: sourceDocument || null, memo: memo || null },
+  );
+  const purchaseId = createPurchase.id;
+
+  await client.graphql<{ createPurchaseItems: Array<{ id: string }> }>(
+    `mutation CastCreatePurchaseItems($purchaseId:ID!,$lines:[PurchaseLineInput!]!) {
+      createPurchaseItems(purchaseId:$purchaseId,lines:$lines) { id }
+    }`,
+    { purchaseId, lines },
+  );
+
+  if (args.markPaidAmountMinor != null) {
+    await client.graphql<{ markPurchasePaid: Row }>(
+      `mutation CastMarkPurchasePaid($purchaseId:ID!,$vendorId:ID,$amountMinor:Float,$note:String) {
+        markPurchasePaid(purchaseId:$purchaseId,vendorId:$vendorId,amountMinor:$amountMinor,note:$note) { id paidAt paidAmountMinor }
+      }`,
+      {
+        purchaseId,
+        vendorId,
+        amountMinor: Number(args.markPaidAmountMinor),
+        note: typeof args.paymentNote === "string" && args.paymentNote.trim() ? args.paymentNote.trim() : null,
+      },
+    );
+  }
+
+  return readPurchaseOrder(client, purchaseId, { limit: Math.min(100, Math.max(25, lines.length)) });
+}
+
 export async function callTool(name: string, args: Args, client: CastClient): Promise<unknown> {
   switch (name) {
     case "find_vendors": {
       const vendors = await findVendors(client);
       return page(vendors.filter(row => matches(args.search, row.id, row.name)), args);
     }
+    case "get_ap_aging": {
+      const { apAgingReport } = await client.graphql<{ apAgingReport: Row }>(
+        `query CastApAging($periodStart:String,$periodEnd:String) {
+          apAgingReport(periodStart:$periodStart,periodEnd:$periodEnd) {
+            asOf totalBalanceMinor
+            rows { partyId partyName balanceMinor bucket0_30 bucket31_60 bucket61_90 bucket90plus }
+          }
+        }`,
+        { periodStart: args.periodStart ?? null, periodEnd: args.periodEnd ?? null },
+      );
+      return apAgingReport;
+    }
+    case "get_vendor_ledger":
+      return getVendorLedger(client, args);
+    case "find_purchases": {
+      const { purchases } = await client.graphql<{ purchases: Row[] }>(
+        `query CastPurchases($status:PurchaseStatus,$vendorId:ID,$includeCancelled:Boolean) {
+          purchases(status:$status,vendorId:$vendorId,includeCancelled:$includeCancelled) {
+            id rfqId vendorId snapshotVendorName date sourceDocument memo status revision lastSentAt hasUnsentChanges paidAt paidAmountMinor totalInvoiceCost createdAt
+          }
+        }`,
+        {
+          status: args.status ?? null,
+          vendorId: args.vendorId ?? null,
+          includeCancelled: Boolean(args.includeCancelled),
+        },
+      );
+      return page(purchases.filter(row => matches(args.search, row.id, row.sourceDocument, row.snapshotVendorName, row.memo, row.date)), args);
+    }
+    case "get_variant_stock": {
+      const variantId = String(args.variantId).trim();
+      if (!variantId) throw new Error("Supply a variant ID.");
+      const { variantStock, variantStockMovements } = await client.graphql<{
+        variantStock: Array<{ id: string; locationId: string | null; qty: number }>;
+        variantStockMovements: Row[];
+      }>(
+        `query CastVariantStock($variantId:ID!,$movementsLimit:Int) {
+          variantStock(variantId:$variantId) { id locationId qty }
+          variantStockMovements(variantId:$variantId,limit:$movementsLimit) { id locationId type qtyDelta unitCost previousCost refType refId reason createdAt }
+        }`,
+        { variantId, movementsLimit: Number(args.movementsLimit ?? 15) },
+      );
+      const totalQty = variantStock.reduce((sum, row) => sum + row.qty, 0);
+      return { variantId, totalQty, locations: variantStock, movements: variantStockMovements };
+    }
+    case "get_reorder_forecast": {
+      const { reorderForecast } = await client.graphql<{ reorderForecast: Row[] }>(
+        `query CastReorderForecast($windowDays:Int,$recentWindowDays:Int,$soonHorizonDays:Int) {
+          reorderForecast(windowDays:$windowDays,recentWindowDays:$recentWindowDays,soonHorizonDays:$soonHorizonDays) {
+            variantId productId productName sku currentQty velocityPerDay baselineVelocityPerDay recentVelocityPerDay velocityBasis daysOfCover leadTimeDays orderByDate status
+          }
+        }`,
+        {
+          windowDays: args.windowDays ?? null,
+          recentWindowDays: args.recentWindowDays ?? null,
+          soonHorizonDays: args.soonHorizonDays ?? null,
+        },
+      );
+      const filtered = reorderForecast.filter(row =>
+        (!args.status || row.status === args.status) &&
+        matches(args.search, row.productName, row.sku, row.variantId),
+      );
+      return page(filtered, args);
+    }
+    case "get_variant_sales_report": {
+      const { variantSalesReport } = await client.graphql<{ variantSalesReport: Row[] }>(
+        `query CastVariantSales($periodStart:String!,$periodEnd:String!) {
+          variantSalesReport(periodStart:$periodStart,periodEnd:$periodEnd) {
+            variantId productName variantLabel sku qtySold revenueMinor costMinor
+          }
+        }`,
+        { periodStart: args.periodStart, periodEnd: args.periodEnd },
+      );
+      return page(variantSalesReport.filter(row => matches(args.search, row.productName, row.variantLabel, row.sku, row.variantId)), args);
+    }
+    case "set_vendor_variant_code":
+      return setVendorVariantCode(client, args);
+    case "create_product_variant": {
+      const { productId, ...variant } = args;
+      const { addVariant } = await client.graphql<{ addVariant: Row }>(
+        `mutation CastAddVariant($productId:ID!,$variant:VariantInput!) {
+          addVariant(productId:$productId,variant:$variant) { id productId sku barcode label unit qtyDecimals priceMinor costMinor }
+        }`,
+        { productId, variant },
+      );
+      return addVariant;
+    }
+    case "save_purchase_order":
+      return savePurchaseOrder(client, args);
     case "find_requisitions":
       return findRequisitions(client, args);
     case "get_requisition":
       return getRequisition(client, args);
-    case "get_purchase_order": {
-      const { purchase } = await client.graphql<{ purchase: (Row & { items: Row[] }) | null }>(
-        `query CastPurchaseOrder($id:ID!) { purchase(id:$id) {
-          id rfqId vendorId snapshotVendorName date sourceDocument memo status revision lastSentAt hasUnsentChanges totalInvoiceCost
-          sections { id name sortOrder }
-          items { id sectionId requisitionItemId variantId description qtyOrdered qtyDelivered baseCostMinor discount taxPct unitCostMinor sortOrder }
-        } }`, { id: args.id });
-      return purchase && { ...purchase, items: page(purchase.items, args) };
-    }
+    case "get_purchase_order":
+      return readPurchaseOrder(client, String(args.id), args);
     case "find_purchase_variants":
       return findPurchaseVariants(client, args);
     case "find_vendor_catalog_items":
@@ -567,6 +817,15 @@ export async function callTool(name: string, args: Args, client: CastClient): Pr
       const { editRfqDraft } = await client.graphql<{ editRfqDraft: RfqSnapshot }>(
         `mutation CastEditRfq($input:RfqDraftEdit!){editRfqDraft(input:$input){${rfqSnapshotFields}}}`, { input });
       return rfqOutput(editRfqDraft, { offset, limit });
+    }
+    case "delete_rfq_draft": {
+      const id = String(args.id).trim();
+      if (!id) throw new Error("Supply an RFQ ID.");
+      const { deleteRfq } = await client.graphql<{ deleteRfq: boolean }>(
+        "mutation CastDeleteRfqDraft($id:ID!) { deleteRfq(id:$id,draftOnly:true) }",
+        { id },
+      );
+      return { id, deleted: deleteRfq };
     }
     case "get_invoice_review":
       return readInvoice(client, args);

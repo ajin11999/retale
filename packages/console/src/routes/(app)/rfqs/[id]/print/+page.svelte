@@ -3,7 +3,7 @@
   import { formatMoney } from "$lib/utils";
   import { t } from "$lib/i18n";
   import Button from "$lib/components/ui/button.svelte";
-  import { Printer, X, Eye, FileText, DollarSign, Barcode, User, Share2, Download, Folder } from "@lucide/svelte";
+  import { Printer, X, Eye, FileText, DollarSign, Barcode, User, Share2, Download, Folder, AlertTriangle } from "@lucide/svelte";
   import { PDFDocument } from "pdf-lib";
   import { domToCanvas } from "modern-screenshot";
   import type { PageData } from "./$types";
@@ -191,6 +191,23 @@
       barcode: null,
     };
   };
+
+  // Linked variant lines that have no mapped vendor code for the selected vendor
+  // will fall back to internal product names on the printed sheet.
+  const missingVendorCodeLines = $derived.by(() => {
+    if (!data.canReadVendorCodes || !rfq?.vendorId || $RefData.fetching) return [];
+    const missing: Array<{ lineNum: number; name: string }> = [];
+    for (const item of items) {
+      if (!item.variantId) continue;
+      if (vendorCodeMap.get(item.variantId)?.trim()) continue;
+      const info = getVariantInfo(item.variantId);
+      missing.push({
+        lineNum: itemLineNumMap.get(item.id) ?? 1,
+        name: info?.name ?? item.description ?? item.variantId,
+      });
+    }
+    return missing;
+  });
 
   const totalTargetCost = $derived(
     items.reduce((sum, i) => sum + i.qtyRequested * i.targetUnitCostMinor, 0)
@@ -590,6 +607,38 @@
       </Button>
     </div>
   </div>
+
+  {#if missingVendorCodeLines.length > 0 && rfq?.vendorId}
+    {@const preview = missingVendorCodeLines.slice(0, 4).map((m) => `#${m.lineNum} ${m.name}`).join(", ")}
+    {@const overflow = missingVendorCodeLines.length - 4}
+    <div
+      data-testid="missing-vendor-codes-warning"
+      class="rounded border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 flex items-start justify-between gap-3 flex-wrap"
+    >
+      <div class="flex items-start gap-2 min-w-0">
+        <AlertTriangle class="size-4 text-amber-600 shrink-0 mt-0.5" />
+        <div class="min-w-0">
+          <span class="font-semibold">
+            {t("rfqPrint.missingVendorCodes", {
+              count: missingVendorCodeLines.length,
+              vendor: rfq.snapshotVendorName,
+            })}
+          </span>
+          <span class="text-amber-800 ml-1 break-words">
+            {preview}{#if overflow > 0} {t("rfqPrint.missingVendorCodesMore", { count: overflow })}{/if}
+          </span>
+        </div>
+      </div>
+      <div class="flex items-center gap-3 shrink-0">
+        <a href={`/rfqs/${rfq.id}`} class="font-semibold underline hover:text-amber-950">
+          {t("rfqPrint.editRfq")}
+        </a>
+        <a href={`/vendors/${rfq.vendorId}`} class="font-semibold underline hover:text-amber-950">
+          {t("rfqPrint.manageVendorCodes")}
+        </a>
+      </div>
+    </div>
+  {/if}
 
   {#if feedback}
     <div class="rounded border px-3 py-1.5 text-xs flex items-center justify-between {feedback.ok ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : 'bg-amber-50 text-amber-800 border-amber-200'}">
