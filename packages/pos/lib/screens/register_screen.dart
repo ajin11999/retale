@@ -25,6 +25,7 @@ import '../sync/connectivity.dart';
 import '../sync/sync_service.dart';
 import '../widgets/common.dart';
 import '../widgets/language_selector_button.dart';
+import '../widgets/order_dump_dialog.dart';
 import '../widgets/quick_picker_grid.dart';
 import 'order_history_screen.dart';
 import 'router_screen.dart';
@@ -35,6 +36,10 @@ const _newCartShortcut = SingleActivator(
 );
 const _chargeShortcut = SingleActivator(
   LogicalKeyboardKey.slash,
+  control: true,
+);
+const _orderDumpShortcut = SingleActivator(
+  LogicalKeyboardKey.quote,
   control: true,
 );
 const _searchSlashShortcut = SingleActivator(LogicalKeyboardKey.slash);
@@ -220,7 +225,18 @@ class _RegisterScreenState extends State<RegisterScreen> {
   }
 
   bool _isOpeningCheckout = false;
+  bool _isOpeningOrderDump = false;
   DateTime? _lastChargeShortcutPressTime;
+
+  Future<void> _openOrderDump() async {
+    if (_isOpeningOrderDump || !mounted) return;
+    _isOpeningOrderDump = true;
+    try {
+      await showOrderDumpDialog(context, posId: widget.session.posId);
+    } finally {
+      _isOpeningOrderDump = false;
+    }
+  }
 
   String get _chargeButtonLabel => tr('register.charge', {
     'shortcut': 'Ctrl+${_chargeShortcut.trigger.keyLabel}',
@@ -306,6 +322,12 @@ class _RegisterScreenState extends State<RegisterScreen> {
   bool _handleKey(KeyEvent event) {
     if (event is KeyUpEvent) return false;
     if (ModalRoute.of(context)?.isCurrent != true) return false;
+    if (event is KeyDownEvent &&
+        (event.logicalKey == LogicalKeyboardKey.f8 ||
+            _orderDumpShortcut.accepts(event, HardwareKeyboard.instance))) {
+      _openOrderDump();
+      return true;
+    }
     if (_handleCartShortcut(event, onCharge: _checkout)) return true;
     if (_handleDigitPickShortcut(event)) return true;
     if (event is! KeyDownEvent) return false;
@@ -856,6 +878,26 @@ class _RegisterScreenState extends State<RegisterScreen> {
                 compactPill: true,
               ),
             const LanguageSelectorButton(iconOnly: true, compact: true),
+            AnimatedBuilder(
+              animation: _sync,
+              builder: (context, _) {
+                final pendingDumps = _sync.pendingDumpCount;
+                final icon = const Icon(Icons.playlist_add);
+                return IconButton(
+                  key: const ValueKey('register-order-dump-button'),
+                  tooltip: tr('register.orderDumpTooltip'),
+                  icon:
+                      pendingDumps > 0
+                          ? Badge.count(count: pendingDumps, child: icon)
+                          : icon,
+                  iconSize: 18,
+                  padding: EdgeInsets.zero,
+                  constraints: compactIconConstraints,
+                  style: compactIconStyle,
+                  onPressed: _openOrderDump,
+                );
+              },
+            ),
             IconButton(
               tooltip: tr('register.refreshCatalog'),
               icon: const Icon(Icons.sync),

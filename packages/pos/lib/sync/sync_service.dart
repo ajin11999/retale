@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../auth/auth_service.dart';
+import '../cache/order_dump_queue.dart';
 import '../cache/order_queue.dart';
 import '../cache/product_cache.dart';
 import '../graphql/graphql_service.dart';
@@ -35,6 +36,9 @@ class SyncService extends ChangeNotifier {
   final _gql = GraphQLService.instance;
   final _cache = ProductCache.instance;
   final _queue = OrderQueue.instance;
+  final _dumpQueue = OrderDumpQueue.instance;
+
+  bool get _hasPendingWork => !_queue.isEmpty || !_dumpQueue.isEmpty;
 
   static const _authStopCodes = {'UNAUTHENTICATED', 'SESSION_INVALID'};
   static const _permissionStopCodes = {
@@ -57,6 +61,7 @@ class SyncService extends ChangeNotifier {
   bool _busy = false;
   bool get busy => _busy;
   int get pendingCount => _queue.length;
+  int get pendingDumpCount => _dumpQueue.length;
   int get failedCount => _queue.failedCount;
   List<QueuedOrder> get queuedOrders => _queue.all;
   bool get isRetryTimerActive => _retryTimer != null;
@@ -90,14 +95,14 @@ class SyncService extends ChangeNotifier {
       return;
     }
     notifyListeners();
-    if (!_queue.isEmpty) {
+    if (_hasPendingWork) {
       _scheduleRetries();
       unawaited(flushQueue());
     }
   }
 
   void _scheduleRetries() {
-    if (_retryTimer != null || _queue.isEmpty || !isAuthenticated()) return;
+    if (_retryTimer != null || !_hasPendingWork || !isAuthenticated()) return;
     _retryTimer = Timer.periodic(_retryInterval, (_) => flushQueue());
   }
 
@@ -179,23 +184,78 @@ class SyncService extends ChangeNotifier {
     }
   }
 
-  /// Attempt to submit every queued order. Stops on network or auth errors.
-  /// Returns the number confirmed by the server.
+  /// Quick-capture one or more Order Dump lines from the register topbar.
+  /// Preserves exact capture timestamps and queues durably if offline.
+  Future<SubmitStatus> submitOrderDumps({
+    required String posId,
+    required List<String> lines,
+  }) async {
+    final cleaned =
+        lines.map((l) => l.trim()).where((l) => l.isNotEmpty).toList();
+    if (cleaned.isEmpty) return SubmitStatus.confirmed;
+
+    final now = DateTime.now().toUtc();
+    final capturedAt = now.toIso8601String();
+    final stamp = now.microsecondsSinceEpoch;
+    final entries = <QueuedOrderDump>[
+      for (var i = 0; i < cleaned.length; i++)
+        QueuedOrderDump(
+          clientDumpId: 'dump-$stamp-$i',
+          posId: posId,
+          rawText: cleaned[i],
+          capturedAt: capturedAt,
+        ),
+    ];
+
+    try {
+      await _gql.mutate(
+        Ops.addOrderDumps,
+        variables: {
+          'input': {
+            'source': 'pos',
+            if (posId.isNotEmpty) 'posId': posId,
+            'entries':
+                entries
+                    .map(
+                      (e) => {
+                        'rawText': e.rawText,
+                        'capturedAt': e.capturedAt,
+                        'clientDumpId': e.clientDumpId,
+                      },
+                    )
+                    .toList(),
+          },
+        },
+      );
+      return SubmitStatus.confirmed;
+    } on GraphQLAppException catch (e) {
+      if (!e.isNetworkError) rethrow;
+      await _dumpQueue.enqueueAll(entries);
+      _scheduleRetries();
+      notifyListeners();
+      return SubmitStatus.queued;
+    }
+  }
+
+  /// Attempt to submit every queued order (and any queued order dumps).
+  /// Stops on network or auth errors. Returns the number of sales confirmed.
   ///
   /// Queued orders are NEVER deleted on error — an order is only removed after
   /// `createPosOrder` succeeds.
   Future<int> flushQueue() async {
-    if (_queue.isEmpty || _busy) return 0;
+    if (!_hasPendingWork || _busy) return 0;
     if (!isAuthenticated()) {
       _stopRetries();
       return 0;
     }
     _setBusy(true);
     var flushed = 0;
+    var networkOrAuthStopped = false;
     try {
       for (final order in _queue.all) {
         if (!isAuthenticated()) {
           _stopRetries();
+          networkOrAuthStopped = true;
           break;
         }
         if (_inFlightLocalIds.contains(order.localId)) continue;
@@ -211,8 +271,12 @@ class SyncService extends ChangeNotifier {
           await _queue.remove(order);
           flushed++;
         } on GraphQLAppException catch (e) {
-          if (e.isNetworkError) break; // still offline — try again later.
+          if (e.isNetworkError) {
+            networkOrAuthStopped = true;
+            break; // still offline — try again later.
+          }
           if (_authStopCodes.contains(e.code)) {
+            networkOrAuthStopped = true;
             // Signed out, session expired, or access token rejected: preserve
             // every queued order. If we still have a refresh token (e.g. clock
             // skew), try rotating once so the next retry has a fresh token.
@@ -246,14 +310,64 @@ class SyncService extends ChangeNotifier {
           );
         } catch (_) {
           // Unexpected runtime/client error: preserve all queued orders.
+          networkOrAuthStopped = true;
           break;
         } finally {
           _inFlightLocalIds.remove(order.localId);
         }
       }
+
+      if (!networkOrAuthStopped && !_dumpQueue.isEmpty && isAuthenticated()) {
+        final byPos = <String, List<QueuedOrderDump>>{};
+        for (final entry in _dumpQueue.all) {
+          byPos.putIfAbsent(entry.posId, () => []).add(entry);
+        }
+        for (final group in byPos.entries) {
+          if (!isAuthenticated()) break;
+          final batch = group.value;
+          try {
+            await _gql.mutate(
+              Ops.addOrderDumps,
+              variables: {
+                'input': {
+                  'source': 'pos',
+                  if (group.key.isNotEmpty) 'posId': group.key,
+                  'entries':
+                      batch
+                          .map(
+                            (e) => {
+                              'rawText': e.rawText,
+                              'capturedAt': e.capturedAt,
+                              'clientDumpId': e.clientDumpId,
+                            },
+                          )
+                          .toList(),
+                },
+              },
+            );
+            await _dumpQueue.removeIds(
+              batch.map((e) => e.clientDumpId).toSet(),
+            );
+          } on GraphQLAppException catch (e) {
+            if (e.isNetworkError) break;
+            if (_authStopCodes.contains(e.code)) {
+              if (e.code == 'UNAUTHENTICATED' && isAuthenticated()) {
+                try {
+                  await onUnauthenticated();
+                } catch (_) {}
+              }
+              if (!isAuthenticated()) _stopRetries();
+              break;
+            }
+            break;
+          } catch (_) {
+            break;
+          }
+        }
+      }
     } finally {
       _setBusy(false);
-      if (_queue.isEmpty || !isAuthenticated()) {
+      if (!_hasPendingWork || !isAuthenticated()) {
         _stopRetries();
       } else {
         _scheduleRetries();

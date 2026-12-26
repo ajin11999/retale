@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'app.dart';
 import 'auth/auth_service.dart';
 import 'auth/token_store.dart';
+import 'cache/order_dump_queue.dart';
 import 'cache/order_queue.dart';
 import 'cache/product_cache.dart';
 import 'config/app_config.dart';
@@ -21,6 +22,7 @@ Future<void> main() async {
   await TokenStore.instance.load();
   await ProductCache.instance.load();
   await OrderQueue.instance.load();
+  await OrderDumpQueue.instance.load();
 
   // Wire token injection without an auth<->graphql import cycle.
   GraphQLService.instance.tokenProvider = AuthService.instance.bearerToken;

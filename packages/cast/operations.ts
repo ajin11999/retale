@@ -88,6 +88,40 @@ const rfqLineEdit = { ...object({
   description: nullable(string(300)), qtyRequested: { type: "integer", minimum: 1, maximum: 1_000_000_000 },
   targetUnitCostMinor: nonNegativeAmount,
 }), minProperties: 1 };
+const orderDumpStatusEnum = { type: "string", enum: ["pending", "processed", "ignored_duplicate", "dismissed"] };
+const orderDumpVariantCheckInput = object({
+  variantId: id,
+  capturedAt: nullable(string(64)),
+}, ["variantId"]);
+const orderDumpResolutionInput = object({
+  id,
+  status: orderDumpStatusEnum,
+  resolvedVariantId: nullable(id),
+  targetRefType: nullable({ type: "string", enum: ["requisition", "rfq", "purchase"] }),
+  targetRefId: nullable(id),
+  resolutionNote: nullable({ type: "string", maxLength: 500 }),
+}, ["id", "status"]);
+const orderDumpEditInput = {
+  ...object({
+    id,
+    rawText: string(1000),
+    status: orderDumpStatusEnum,
+    resolutionNote: nullable({ type: "string", maxLength: 500 }),
+  }, ["id"]),
+  minProperties: 2,
+};
+const requisitionLineInput = object({
+  sectionName: nullable(string(200)),
+  variantId: nullable(id),
+  description: nullable(string(300)),
+  qtyRequested: { type: "number", exclusiveMinimum: 0, maximum: 1_000_000_000 },
+  estimatedUnitCostMinor: nonNegativeAmount,
+}, ["qtyRequested"]);
+const orderDumpFields = [
+  "id clientDumpId rawText status source posId posCode posLocationId capturedAt",
+  "resolvedVariantId resolvedVariantSku resolvedVariantName targetRefType targetRefId",
+  "resolutionNote createdByUserId createdByName resolvedByUserId resolvedAt createdAt updatedAt",
+].join(" ");
 
 export const tools = [
   { name: "find_vendors", description: "Find active Retale vendors by name or ID.", inputSchema: object({ search, ...paging }) },
@@ -145,6 +179,38 @@ export const tools = [
   }, ["vendorId", "date", "lines"]) },
   { name: "find_requisitions", description: "Find existing purchase requisitions by name or ID, including cancelled records. Exact matches come first; use the total exact-match count before choosing a target.", inputSchema: object({ search, ...paging }, ["search"]) },
   { name: "get_requisition", description: "Read one purchase requisition by exact ID, with sections, paged quantities, and active purchasing guidance for the returned variants.", inputSchema: object({ id, ...paging }, ["id"]) },
+  { name: "save_requisition_items", description: "Append approved lines into an existing purchase requisition (matching or creating brand/category sections while preserving order) or create a new requisition when no duplicate active name exists. Do not invent estimatedUnitCostMinor when only a quantity was provided. Reads the updated requisition back.", inputSchema: {
+    ...object({
+      requisitionId: id,
+      createRequisitionName: string(200),
+      items: { ...array(requisitionLineInput, 250), minItems: 1 },
+    }, ["items"]),
+    oneOf: [{ required: ["requisitionId"] }, { required: ["createRequisitionName"] }],
+  } },
+  { name: "adjust_variant_stock", description: "Post an approved manual stock adjustment (qtyDelta positive to add, negative to deduct) for a verified variantId and explicit locationId (pass null only when the unlocated root bucket is the verified target) with an audit reason. Reads updated variant stock back.", inputSchema: object({
+    variantId: id,
+    locationId: nullable(id),
+    qtyDelta: { type: "number", not: { const: 0 } },
+    reason: string(500),
+  }, ["variantId", "locationId", "qtyDelta", "reason"]) },
+  { name: "list_order_dumps", description: "Read quick-captured Order Dump lines from POS, Console, or Cast. Defaults to status='pending'; pass status='all' to list all statuses.", inputSchema: object({
+    status: { type: "string", enum: ["pending", "processed", "ignored_duplicate", "dismissed", "all"] },
+    search,
+    ...paging,
+  }) },
+  { name: "add_order_dumps", description: "Append one or more raw Order Dump lines (newline-separated) into the pending queue.", inputSchema: object({
+    text: string(10000),
+  }, ["text"]) },
+  { name: "check_order_dump_variants", description: "Run deterministic 4-way deduplication (open Requisitions, active RFQs, open POs, recent deliveries) and per-location + movement-since-capture stock calibration safety checks for candidate variants resolved from Order Dump lines.", inputSchema: object({
+    items: { ...array(orderDumpVariantCheckInput, 100), minItems: 1 },
+  }, ["items"]) },
+  { name: "update_order_dumps", description: "Edit a single Order Dump entry (fix rawText typo, note, or status) or batch-resolve triaged Order Dump entries (processed, ignored_duplicate, dismissed) with resolvedVariantId, targetRefType, targetRefId, and resolutionNote after buyer approval.", inputSchema: {
+    ...object({
+      edit: orderDumpEditInput,
+      resolutions: { ...array(orderDumpResolutionInput, 100), minItems: 1 },
+    }),
+    oneOf: [{ required: ["edit"] }, { required: ["resolutions"] }],
+  } },
   { name: "find_purchase_variants", description: "Read variant candidates by SKU, label, or product text, or check an exact vendor part number for a known vendor ID. Returns active purchasing guidance. Supply vendorId to check advice for that supplier. Review multiple matches.", inputSchema: {
     ...object({ search, vendorId: id, vendorCode: string(100), limit: pageLimit }),
     oneOf: [{ required: ["search"] }, { required: ["vendorId", "vendorCode"] }],
@@ -657,6 +723,91 @@ async function savePurchaseOrder(client: CastClient, args: Args) {
   return readPurchaseOrder(client, purchaseId, { limit: Math.min(100, Math.max(25, lines.length)) });
 }
 
+async function saveRequisitionItems(client: CastClient, args: Args) {
+  let requisitionId = typeof args.requisitionId === "string" ? args.requisitionId.trim() : "";
+  const createName = typeof args.createRequisitionName === "string" ? args.createRequisitionName.trim() : "";
+  const items = (args.items ?? []) as Array<{
+    sectionName?: string | null;
+    variantId?: string | null;
+    description?: string | null;
+    qtyRequested: number;
+    estimatedUnitCostMinor?: number | null;
+  }>;
+  if (Boolean(requisitionId) === Boolean(createName)) {
+    throw new Error("Supply either requisitionId or createRequisitionName.");
+  }
+  if (!items.length) throw new Error("Supply at least one requisition line.");
+
+  if (createName) {
+    const existing = await findRequisitions(client, { search: createName, limit: 100 });
+    const activeExact = (existing.items as Array<{ id: string; match: string; status: string }>)
+      .find((r) => r.match === "name" && r.status !== "cancelled");
+    if (activeExact) {
+      throw new Error(`Requisition "${createName}" already exists (${activeExact.id}, status=${activeExact.status}). Pass requisitionId instead.`);
+    }
+    const { createRequisition } = await client.graphql<{ createRequisition: { id: string } }>(
+      "mutation CastCreateRequisition($name:String!) { createRequisition(name:$name) { id } }",
+      { name: createName },
+    );
+    requisitionId = createRequisition.id;
+  }
+
+  const { requisition } = await client.graphql<{
+    requisition: { id: string; sections: Array<{ id: string; name: string }> } | null;
+  }>(
+    "query CastRequisitionSections($id:ID!) { requisition(id:$id) { id sections { id name sortOrder } } }",
+    { id: requisitionId },
+  );
+  if (!requisition) throw new Error(`Requisition ${requisitionId} was not found.`);
+
+  const sectionByKey = new Map<string, string>();
+  for (const sec of requisition.sections) {
+    sectionByKey.set(normalizedName(sec.name), sec.id);
+  }
+
+  const createdItems: Row[] = [];
+  for (const line of items) {
+    let sectionId: string | null = null;
+    const rawSec = line.sectionName?.trim() || "";
+    if (rawSec) {
+      const key = normalizedName(rawSec);
+      let foundId = sectionByKey.get(key);
+      if (!foundId) {
+        const { createRequisitionSection } = await client.graphql<{ createRequisitionSection: { id: string; name: string } }>(
+          "mutation CastCreateRequisitionSection($requisitionId:ID!,$name:String!) { createRequisitionSection(requisitionId:$requisitionId,name:$name) { id name } }",
+          { requisitionId, name: rawSec },
+        );
+        foundId = createRequisitionSection.id;
+        sectionByKey.set(key, foundId);
+      }
+      sectionId = foundId;
+    }
+
+    const { createRequisitionItem } = await client.graphql<{ createRequisitionItem: Row }>(
+      `mutation CastCreateRequisitionItem($requisitionId:ID!,$sectionId:ID,$variantId:ID,$description:String,$qtyRequested:Float!,$estimatedUnitCostMinor:Float) {
+        createRequisitionItem(requisitionId:$requisitionId,sectionId:$sectionId,variantId:$variantId,description:$description,qtyRequested:$qtyRequested,estimatedUnitCostMinor:$estimatedUnitCostMinor) {
+          id requisitionId sectionId variantId description qtyRequested qtyOrdered estimatedUnitCostMinor sortOrder
+        }
+      }`,
+      {
+        requisitionId,
+        sectionId,
+        variantId: line.variantId ?? null,
+        description: line.description ?? null,
+        qtyRequested: line.qtyRequested,
+        estimatedUnitCostMinor: line.estimatedUnitCostMinor ?? null,
+      },
+    );
+    createdItems.push(createRequisitionItem);
+  }
+
+  return {
+    requisition: await getRequisition(client, { id: requisitionId, limit: Math.min(100, Math.max(25, items.length)) }),
+    addedCount: createdItems.length,
+    addedItems: createdItems,
+  };
+}
+
 export async function callTool(name: string, args: Args, client: CastClient): Promise<unknown> {
   switch (name) {
     case "find_vendors": {
@@ -756,6 +907,104 @@ export async function callTool(name: string, args: Args, client: CastClient): Pr
       return findRequisitions(client, args);
     case "get_requisition":
       return getRequisition(client, args);
+    case "save_requisition_items":
+      return saveRequisitionItems(client, args);
+    case "adjust_variant_stock": {
+      const variantId = String(args.variantId).trim();
+      const qtyDelta = Number(args.qtyDelta);
+      const reason = String(args.reason ?? "").trim();
+      if (!variantId) throw new Error("Supply a variant ID.");
+      if (!Number.isFinite(qtyDelta) || qtyDelta === 0) throw new Error("qtyDelta must be a non-zero number.");
+      if (!reason) throw new Error("Supply an audit reason for the stock adjustment.");
+      const locationId = args.locationId == null ? null : String(args.locationId).trim() || null;
+      const { adjustStock } = await client.graphql<{ adjustStock: Row }>(
+        `mutation CastAdjustStock($variantId:ID!,$locationId:ID,$qtyDelta:Float!,$reason:String) {
+          adjustStock(variantId:$variantId,locationId:$locationId,qtyDelta:$qtyDelta,reason:$reason) {
+            id variantId locationId type qtyDelta reason createdAt
+          }
+        }`,
+        { variantId, locationId, qtyDelta, reason },
+      );
+      const { variantStock } = await client.graphql<{ variantStock: Array<{ id: string; locationId: string | null; qty: number }> }>(
+        "query CastReadAdjustedStock($variantId:ID!) { variantStock(variantId:$variantId) { id locationId qty } }",
+        { variantId },
+      );
+      return {
+        movement: adjustStock,
+        totalQty: variantStock.reduce((sum, row) => sum + row.qty, 0),
+        locations: variantStock,
+      };
+    }
+    case "list_order_dumps": {
+      const rawStatus = typeof args.status === "string" ? args.status : "pending";
+      const status = rawStatus === "all" ? null : rawStatus;
+      const searchStr = typeof args.search === "string" && args.search.trim() ? args.search.trim() : null;
+      const { orderDumps } = await client.graphql<{ orderDumps: Row[] }>(
+        `query CastOrderDumps($status:OrderDumpStatus,$search:String,$limit:Int) {
+          orderDumps(status:$status,search:$search,limit:$limit) { ${orderDumpFields} }
+        }`,
+        { status, search: searchStr, limit: 500 },
+      );
+      return page(orderDumps, args);
+    }
+    case "add_order_dumps": {
+      const text = String(args.text ?? "").trim();
+      if (!text) throw new Error("Supply at least one order dump line.");
+      const { addOrderDumps } = await client.graphql<{ addOrderDumps: Row[] }>(
+        `mutation CastAddOrderDumps($input:AddOrderDumpsInput!) {
+          addOrderDumps(input:$input) { ${orderDumpFields} }
+        }`,
+        { input: { text, source: "cast" } },
+      );
+      return { addedCount: addOrderDumps.length, items: addOrderDumps };
+    }
+    case "check_order_dump_variants": {
+      const items = (args.items ?? []) as Array<{ variantId: string; capturedAt?: string | null }>;
+      if (!items.length) throw new Error("Supply at least one variant check item.");
+      const { orderDumpVariantChecks } = await client.graphql<{ orderDumpVariantChecks: Row[] }>(
+        `query CastOrderDumpVariantChecks($items:[OrderDumpVariantCheckInput!]!) {
+          orderDumpVariantChecks(items:$items) {
+            variantId capturedAt productId productName variantLabel sku primaryVendorId primaryVendorName
+            totalQty preferredLocationId preferredLocationName
+            locations { locationId locationName qty }
+            movementsSinceCaptureCount netQtyDeltaSinceCapture
+            movementsSinceCapture { type qtyDelta locationId reason createdAt }
+            safeAutoAdjust safeAutoAdjustLocationId stockCalibrationHoldReason
+            openRequisitions { requisitionId requisitionName status requisitionItemId qtyRequested qtyOrdered remainingQty }
+            activeRfqs { rfqId rfqNumber status vendorId vendorName rfqItemId qtyRequested }
+            openPurchases { purchaseId sourceDocument vendorId vendorName date qtyOrdered qtyDelivered remainingQty }
+            recentDeliveries { deliveryId purchaseId vendorName qtyReceived deliveredAt afterCapture }
+          }
+        }`,
+        { items },
+      );
+      return { items: orderDumpVariantChecks };
+    }
+    case "update_order_dumps": {
+      if (args.edit) {
+        const edit = args.edit as { id: string; rawText?: string; status?: string; resolutionNote?: string | null };
+        const variables: Record<string, unknown> = { id: edit.id };
+        if (edit.rawText !== undefined) variables.rawText = edit.rawText;
+        if (edit.status !== undefined) variables.status = edit.status;
+        if (edit.resolutionNote !== undefined) variables.resolutionNote = edit.resolutionNote;
+        const { updateOrderDump } = await client.graphql<{ updateOrderDump: Row }>(
+          `mutation CastUpdateOrderDump($id:ID!,$rawText:String,$status:OrderDumpStatus,$resolutionNote:String) {
+            updateOrderDump(id:$id,rawText:$rawText,status:$status,resolutionNote:$resolutionNote) { ${orderDumpFields} }
+          }`,
+          variables,
+        );
+        return updateOrderDump;
+      }
+      const resolutions = (args.resolutions ?? []) as Row[];
+      if (!resolutions.length) throw new Error("Supply edit or resolutions.");
+      const { resolveOrderDumps } = await client.graphql<{ resolveOrderDumps: Row[] }>(
+        `mutation CastResolveOrderDumps($resolutions:[ResolveOrderDumpInput!]!) {
+          resolveOrderDumps(resolutions:$resolutions) { ${orderDumpFields} }
+        }`,
+        { resolutions },
+      );
+      return { resolvedCount: resolveOrderDumps.length, items: resolveOrderDumps };
+    }
     case "get_purchase_order":
       return readPurchaseOrder(client, String(args.id), args);
     case "find_purchase_variants":

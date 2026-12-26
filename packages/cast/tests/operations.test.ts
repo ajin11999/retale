@@ -603,3 +603,105 @@ test("draft RFQ line removal, draft deletion, vendor code mapping, variant creat
   }, client)).toMatchObject({ id: "po-new", paidAmountMinor: 506.25, totalInvoiceCost: 506.25, items: { total: 1 } });
   expect(seen).toContain("CastMarkPurchasePaid");
 });
+
+test("order dump triage, 4-way variant check, requisition item append, and location-targeted stock adjustment", async () => {
+  const dumpRow = {
+    id: "dump-1", clientDumpId: "pos-1", rawText: "injector pcx = 5, sisa 1",
+    status: "pending", source: "pos", posId: "pos-1", posCode: "C1", posLocationId: "loc-main",
+    capturedAt: "2026-12-25T03:00:00.000Z", resolvedVariantId: null, resolvedVariantSku: null,
+    resolvedVariantName: null, targetRefType: null, targetRefId: null, resolutionNote: null,
+    createdByUserId: "u-1", createdByName: "Clerk", resolvedByUserId: null, resolvedAt: null,
+    createdAt: "2026-12-25T03:00:00.000Z", updatedAt: "2026-12-25T03:00:00.000Z",
+  };
+  const calls: Array<{ name: string; variables: Record<string, unknown> }> = [];
+  const client = mockClient((name, variables) => {
+    calls.push({ name, variables });
+    switch (name) {
+      case "CastOrderDumps":
+        return { orderDumps: [dumpRow] };
+      case "CastAddOrderDumps":
+        return { addOrderDumps: [{ ...dumpRow, id: "dump-2", source: "cast", rawText: "clutch weight kwb = 10" }] };
+      case "CastOrderDumpVariantChecks":
+        return {
+          orderDumpVariantChecks: [{
+            variantId: "var-1", capturedAt: dumpRow.capturedAt, productId: "p-1",
+            productName: "Injector PCX 160", variantLabel: "Keihin", sku: "INJ-PCX",
+            primaryVendorId: "v-1", primaryVendorName: "HGP", totalQty: 7,
+            preferredLocationId: "loc-main", preferredLocationName: "Main Shop",
+            locations: [{ locationId: "loc-main", locationName: "Main Shop", qty: 7 }],
+            movementsSinceCaptureCount: 0, netQtyDeltaSinceCapture: 0, movementsSinceCapture: [],
+            safeAutoAdjust: true, safeAutoAdjustLocationId: "loc-main", stockCalibrationHoldReason: null,
+            openRequisitions: [], activeRfqs: [], openPurchases: [], recentDeliveries: [],
+          }],
+        };
+      case "CastRequisitionSections":
+        return { requisition: { id: "req-hgp", sections: [{ id: "sec-keihin", name: "Keihin", sortOrder: 0 }] } };
+      case "CastCreateRequisitionSection":
+        return { createRequisitionSection: { id: "sec-new", name: String(variables.name) } };
+      case "CastCreateRequisitionItem":
+        return { createRequisitionItem: { id: "ri-1", ...variables, qtyOrdered: 0, sortOrder: 1 } };
+      case "CastRequisition":
+        return {
+          requisition: {
+            id: "req-hgp", name: "HGP", status: "open", createdByUserId: "u-1",
+            createdAt: "1796636125000", updatedAt: "1796636125000",
+            sections: [{ id: "sec-keihin", name: "Keihin", sortOrder: 0 }, { id: "sec-new", name: "AHM", sortOrder: 1 }],
+            items: [{ id: "ri-1", sectionId: "sec-keihin", variantId: "var-1", description: null, qtyRequested: 5, qtyOrdered: 0, estimatedUnitCostMinor: 0, sortOrder: 1 }],
+          },
+        };
+      case "CastPurchasingGuidance":
+        return { purchasingGuidanceForVariants: [] };
+      case "CastAdjustStock":
+        expect(variables).toEqual({ variantId: "var-1", locationId: "loc-main", qtyDelta: -6, reason: "spot count from order dump dump-1" });
+        return { adjustStock: { id: "mov-1", variantId: "var-1", locationId: "loc-main", type: "adjustment_out", qtyDelta: -6, reason: variables.reason, createdAt: "2026-12-25T04:00:00.000Z" } };
+      case "CastReadAdjustedStock":
+        return { variantStock: [{ id: "sl-1", locationId: "loc-main", qty: 1 }] };
+      case "CastUpdateOrderDump":
+        expect(variables).toEqual({ id: "dump-1", rawText: "injector pcx 160 = 5, sisa 1" });
+        return { updateOrderDump: { ...dumpRow, rawText: "injector pcx 160 = 5, sisa 1" } };
+      case "CastResolveOrderDumps":
+        return { resolveOrderDumps: [{ ...dumpRow, status: "processed", resolvedVariantId: "var-1", targetRefType: "requisition", targetRefId: "req-hgp", resolutionNote: "Added 5 pcs to HGP" }] };
+      default:
+        throw new Error(`Unexpected operation: ${name}`);
+    }
+  });
+
+  expect(await invoke("list_order_dumps", {}, client)).toMatchObject({ total: 1, items: [{ id: "dump-1", status: "pending" }] });
+  expect(calls[0]?.variables.status).toBe("pending");
+  expect(await invoke("list_order_dumps", { status: "all" }, client)).toMatchObject({ total: 1 });
+  expect(calls[1]?.variables.status).toBeNull();
+
+  expect(await invoke("add_order_dumps", { text: "clutch weight kwb = 10" }, client)).toMatchObject({ addedCount: 1 });
+  expect(await invoke("check_order_dump_variants", {
+    items: [{ variantId: "var-1", capturedAt: dumpRow.capturedAt }],
+  }, client)).toMatchObject({ items: [{ variantId: "var-1", safeAutoAdjust: true, safeAutoAdjustLocationId: "loc-main" }] });
+
+  expect(await invoke("save_requisition_items", {
+    requisitionId: "req-hgp",
+    items: [
+      { sectionName: "keihin", variantId: "var-1", qtyRequested: 5 },
+      { sectionName: "AHM", description: "New AHM clip", qtyRequested: 10 },
+    ],
+  }, client)).toMatchObject({ addedCount: 2, requisition: { id: "req-hgp" } });
+  // Matched existing "Keihin" case-insensitively and only created "AHM"
+  expect(calls.filter(c => c.name === "CastCreateRequisitionSection")).toHaveLength(1);
+
+  await expect(invoke("adjust_variant_stock", {
+    variantId: "var-1", locationId: "loc-main", qtyDelta: 0, reason: "noop",
+  }, client)).rejects.toThrow("Invalid input");
+  expect(await invoke("adjust_variant_stock", {
+    variantId: "var-1", locationId: "loc-main", qtyDelta: -6, reason: "spot count from order dump dump-1",
+  }, client)).toMatchObject({ totalQty: 1, movement: { qtyDelta: -6 } });
+
+  // Single edit omits untouched resolutionNote instead of clearing it to null
+  expect(await invoke("update_order_dumps", {
+    edit: { id: "dump-1", rawText: "injector pcx 160 = 5, sisa 1" },
+  }, client)).toMatchObject({ rawText: "injector pcx 160 = 5, sisa 1" });
+
+  expect(await invoke("update_order_dumps", {
+    resolutions: [{
+      id: "dump-1", status: "processed", resolvedVariantId: "var-1",
+      targetRefType: "requisition", targetRefId: "req-hgp", resolutionNote: "Added 5 pcs to HGP",
+    }],
+  }, client)).toMatchObject({ resolvedCount: 1, items: [{ status: "processed" }] });
+});

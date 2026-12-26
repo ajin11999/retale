@@ -43,6 +43,7 @@
   "register.title": "Register",
   "register.searchPlaceholder": "Scan barcode or type name (F3)",
   "register.refreshCatalog": "Refresh catalog",
+  "register.orderDumpTooltip": "Order dump (F8 / Ctrl+')",
   "register.shiftOrders": "This shift’s orders",
   "register.closeShift": "Close shift",
   "register.logout": "Log out",
@@ -230,5 +231,12 @@
   "common.search": "Search",
   "common.logout": "Log out",
   "common.cannotReachServer": "Cannot reach the server. Check the connection.",
-  "common.unknownServerError": "Unknown server error"
+  "common.unknownServerError": "Unknown server error",
+
+  "orderDump.title": "Order Dump",
+  "orderDump.placeholder": "One item per line, e.g.\ninjector pcx = 5, sisa 1\nclutch weight kwb = 10",
+  "orderDump.helper": "Enter: new line · Ctrl+Enter: save · Esc: close (processed in Retale Cast)",
+  "orderDump.savedSnack": "Saved {count} item(s) to Order Dump",
+  "orderDump.queuedSnack": "Queued {count} dump item(s) offline — will sync automatically",
+  "orderDump.queuedBanner": "{count} offline dump item(s) waiting to sync"
 }

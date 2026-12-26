@@ -24,6 +24,7 @@ import * as reorderDomain from "./reorder.ts";
 import * as reportsDomain from "./reports.ts";
 import * as requisitionsDomain from "./requisitions.ts";
 import * as rfqDomain from "./rfq.ts";
+import * as orderDumpsDomain from "./order-dumps.ts";
 import * as rbacDomain from "./rbac.ts";
 import * as stockDomain from "./stock.ts";
 import * as trackingDomain from "./tracking.ts";
@@ -86,6 +87,7 @@ export const schema = createSchema<GraphQLContext>({
     journalDomain.typeDefs,
     requisitionsDomain.typeDefs,
     rfqDomain.typeDefs,
+    orderDumpsDomain.typeDefs,
   ],
   resolvers: [
     baseResolvers,
@@ -120,5 +122,6 @@ export const schema = createSchema<GraphQLContext>({
     journalDomain.resolvers,
     requisitionsDomain.resolvers,
     rfqDomain.resolvers,
+    orderDumpsDomain.resolvers,
   ],
 });

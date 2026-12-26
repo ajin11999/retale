@@ -231,4 +231,13 @@ class Ops {
       }
     }
   ''';
+
+  /// Quick-capture one or more reorder / low-stock notes for Retale Cast.
+  static const addOrderDumps = '''
+    mutation AddOrderDumps(\$input: AddOrderDumpsInput!) {
+      addOrderDumps(input: \$input) {
+        id rawText status capturedAt
+      }
+    }
+  ''';
 }

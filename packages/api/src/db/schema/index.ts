@@ -28,6 +28,7 @@ export * from "./business.ts";
 export * from "./addresses.ts";
 export * from "./requisitions.ts";
 export * from "./rfqs.ts";
+export * from "./order-dumps.ts";
 export * from "./document-sequences.ts";
 
 export * from "./agent-workflows.ts";

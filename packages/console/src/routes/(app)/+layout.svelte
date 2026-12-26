@@ -19,6 +19,7 @@
     ShoppingCart,
     FileText,
     RefreshCw,
+    Inbox,
     ClipboardList,
     Send,
     Truck,
@@ -87,6 +88,7 @@
       icon: ShoppingCart,
       items: [
         { href: "/purchases", labelKey: "nav.purchases", icon: FileText },
+        { href: "/order-dumps", labelKey: "nav.orderDumps", icon: Inbox },
         { href: "/reorder", labelKey: "nav.reorder", icon: RefreshCw },
         { href: "/requisitions", labelKey: "nav.requisitions", icon: ClipboardList },
         { href: "/rfqs", labelKey: "nav.rfqs", icon: Send },

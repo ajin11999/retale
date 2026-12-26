@@ -43,6 +43,7 @@
   "register.title": "Kasir",
   "register.searchPlaceholder": "Pindai barcode atau ketik nama (F3)",
   "register.refreshCatalog": "Perbarui katalog",
+  "register.orderDumpTooltip": "Catatan order (F8 / Ctrl+')",
   "register.shiftOrders": "Pesanan shift ini",
   "register.closeShift": "Tutup sesi",
   "register.logout": "Keluar",
@@ -230,5 +231,12 @@
   "common.search": "Cari",
   "common.logout": "Keluar",
   "common.cannotReachServer": "Tidak dapat menjangkau server. Periksa koneksi.",
-  "common.unknownServerError": "Kesalahan server tidak diketahui"
+  "common.unknownServerError": "Kesalahan server tidak diketahui",
+
+  "orderDump.title": "Catatan Order (Dump)",
+  "orderDump.placeholder": "Satu barang per baris, contoh:\ninjector pcx = 5, sisa 1\nclutch weight kwb = 10",
+  "orderDump.helper": "Enter: baris baru · Ctrl+Enter: simpan · Esc: tutup (diproses di Retale Cast)",
+  "orderDump.savedSnack": "{count} baris tersimpan ke Catatan Order",
+  "orderDump.queuedSnack": "{count} baris disimpan offline — akan sinkron otomatis",
+  "orderDump.queuedBanner": "{count} catatan offline menunggu sinkronisasi"
 }

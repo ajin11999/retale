@@ -32,8 +32,19 @@ A pricelist upload or pasted CSV/table starts a read-only review in this chat. R
 
 - Before creating a requisition, use `find_requisitions` to look for the name, including cancelled records. Check the exact match count across all pages and confirm with the buyer before creating a duplicate. Use `get_requisition` to read the target's status, sections, and lines before changing it.
 - For each added line, resolve the requested product to the correct existing variant and preserve the requested quantity. Put it in the appropriate existing section based on the product/brand (for example, DID chain in `DID`, NGK spark plug cap in `NGK`); do not leave it unsectioned when a matching section exists. If no matching section exists and the right section name is clear, create it; ask when the product or section is ambiguous.
-- Keep existing section and line ordering; append new lines to the end of the appropriate section. When the available operation cannot set a section or order directly, use the signed-in Retale GraphQL API. Read the requisition back and verify each new line's variant, quantity, and section before reporting completion.
+- Keep existing section and line ordering; append new lines to the end of the appropriate section using `save_requisition_items` (or the signed-in Retale GraphQL API when needed). Read the requisition back and verify each new line's variant, quantity, and section before reporting completion.
 - Do not invent an estimated cost when only a quantity was provided. When asked to clean fulfilled lines, limit cleanup to the specified requisition(s), remove only lines whose remaining quantity (`qtyRequested - qtyOrdered`) is zero or less, and verify that all outstanding lines remain. Disclose that deleting a line can clear its requisition link from related RFQ/PO records; do not delete those records.
+
+## Order dumps (POS / Console quick capture)
+
+Order Dump lines are raw reorder or low-stock notes captured from the POS topbar (`F8` / `Ctrl+'`), Console (`/order-dumps`), or Cast with zero server-side AI. All interpretation and triage happen locally in this Cast conversation.
+
+1. **Read and parse pending dumps locally.** Call `list_order_dumps` (`status: "pending"`). Parse each line's product query, requested order quantity, and optional physical shelf count (e.g. `sisa 1`, `tinggal 2`, `habis` → `observedQty`). Resolve candidate variants via `find_purchase_variants` and ask the buyer when a line matches multiple variants.
+2. **Run deterministic 4-way deduplication and stock checks.** Pass resolved `{ variantId, capturedAt }` pairs into `check_order_dump_variants`:
+   - If the variant already has open coverage on `openRequisitions`, `activeRfqs`, or `openPurchases` (or arrived on `recentDeliveries` after `capturedAt`), do **not** create a duplicate order line—propose marking the dump `ignored_duplicate` with a `resolutionNote` naming the existing document and quantity.
+   - For new items, propose routing each line into the matching existing category/vendor Purchase Requisition (and brand section) via `save_requisition_items`, or into a draft RFQ when requested.
+   - When `observedQty` was noted, propose a spot-count stock adjustment via `adjust_variant_stock` **only** when `safeAutoAdjust` is `true` (zero movements since `capturedAt` and single-location stock, targeting `safeAutoAdjustLocationId`). When `safeAutoAdjust` is `false` (`movements_since_capture`, `multi_location_stock`, etc.)—or when no shelf count was typed on an item whose `totalQty` is suspiciously high—surface the movements or per-location balances and hold the stock adjustment for buyer confirmation.
+3. **Wait for explicit buyer approval.** Present the grouped triage table (duplicates to close, requisition/RFQ additions, safe vs. held stock adjustments, and ambiguous items) and wait for explicit approval in chat before calling `save_requisition_items`, `save_rfq_draft` / `edit_rfq_draft`, `adjust_variant_stock`, and `update_order_dumps`.
 
 ## Review invoices in this conversation
 
