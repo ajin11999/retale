@@ -256,7 +256,7 @@
     if (!canAdd(group, variant)) return;
     group.items.push({
       id: variant.id, variantId: variant.id, variant, eligible: true, sectionKey: "",
-      displayStyle: group.key === "lubricants" && variant.thumbnailUrl ? "photo" : "badge",
+      displayStyle: variant.thumbnailUrl ? "photo" : "badge",
       badgeTone: "neutral", badgeText: "", tileLabel: "",
     });
     editId = variant.id;

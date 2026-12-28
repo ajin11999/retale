@@ -1,8 +1,7 @@
-// Integration tests for product-image-service — image processing and the
-// gallery CRUD. The Blob upload itself needs BLOB_READ_WRITE_TOKEN (unset in
-// tests), so the upload path is covered only up to its NOT_CONFIGURED guard;
-// processing, delete, reorder and list are exercised in full. Runs against
-// the local Docker MariaDB and WIPEs the product tables between tests.
+// Integration tests for product-image-service — image processing, local-disk
+// fallback storage (when BLOB_READ_WRITE_TOKEN is unset), and gallery CRUD.
+// Runs against the local Docker MariaDB and WIPEs the product tables between
+// tests.
 //
 //   bun test src/services/product-image-service.test.ts
 
@@ -14,6 +13,11 @@ import { ulid } from "ulid";
 import { users } from "../db/schema/auth.ts";
 import { productImages, products } from "../db/schema/products.ts";
 import { db } from "../lib/db.ts";
+import {
+  localProductImagePath,
+  localProductImagePathFromUrl,
+  PRODUCT_IMAGE_URL_PREFIX,
+} from "../lib/uploads.ts";
 import {
   addProductImage,
   deleteProductImage,
@@ -144,13 +148,38 @@ describe("addProductImage", () => {
     );
   });
 
-  test("reports NOT_CONFIGURED when the blob token is absent", async () => {
-    // BLOB_READ_WRITE_TOKEN is unset in the test env.
-    const productId = await seedProduct();
-    await expectError(
-      addProductImage({ productId, data: new Uint8Array([1]) }),
-      "NOT_CONFIGURED",
-    );
+  test("stores optimized WebPs on local disk when the blob token is absent and removes them on delete", async () => {
+    const prevToken = process.env.BLOB_READ_WRITE_TOKEN;
+    delete process.env.BLOB_READ_WRITE_TOKEN;
+    try {
+      const productId = await seedProduct();
+      const png = await pngBuffer(800, 600);
+      const saved = await addProductImage({ productId, data: new Uint8Array(png) });
+
+      expect(saved.detailUrl.startsWith(PRODUCT_IMAGE_URL_PREFIX)).toBe(true);
+      expect(saved.thumbnailUrl.startsWith(PRODUCT_IMAGE_URL_PREFIX)).toBe(true);
+      expect(saved.width).toBe(800);
+      expect(saved.height).toBe(600);
+
+      const detailPath = localProductImagePathFromUrl(saved.detailUrl)!;
+      const thumbPath = localProductImagePathFromUrl(saved.thumbnailUrl)!;
+      expect(await Bun.file(detailPath).exists()).toBe(true);
+      expect(await Bun.file(thumbPath).exists()).toBe(true);
+
+      await deleteProductImage(saved.id);
+      expect(await listProductImages(productId)).toHaveLength(0);
+      expect(await Bun.file(detailPath).exists()).toBe(false);
+      expect(await Bun.file(thumbPath).exists()).toBe(false);
+    } finally {
+      if (prevToken !== undefined) process.env.BLOB_READ_WRITE_TOKEN = prevToken;
+    }
+  });
+
+  test("rejects unsafe local image filenames", () => {
+    expect(localProductImagePath("../secret.webp")).toBeNull();
+    expect(localProductImagePath("a/b.webp")).toBeNull();
+    expect(localProductImagePath("test.png")).toBeNull();
+    expect(localProductImagePath("01ABC_123-thumb.webp")).not.toBeNull();
   });
 });
 

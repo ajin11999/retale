@@ -8,6 +8,7 @@ import { Elysia } from "elysia";
 import { GraphQLError } from "graphql";
 import { requirePermission } from "../lib/authz.ts";
 import { buildContext } from "../lib/context.ts";
+import { localProductImagePath } from "../lib/uploads.ts";
 import { addProductImage, ImageError } from "../services/product-image-service.ts";
 
 /** HTTP status for an ImageError code. */
@@ -23,7 +24,27 @@ function statusFor(code: ImageError["code"]): number {
   }
 }
 
-export const productImagesRoute = new Elysia().post(
+export const productImagesRoute = new Elysia()
+  // Serve locally-stored product gallery WebPs. Reads only — no auth; matches
+  // GET /business-logo so the POS web app (:8081) and Console proxy (:443) can
+  // display product pictures on the LAN. Filenames are immutable ULIDs.
+  .get("/product-images/:filename", async ({ params, set }) => {
+    const filePath = localProductImagePath(params.filename);
+    if (!filePath) {
+      set.status = 400;
+      return { error: "invalid image filename" };
+    }
+    const file = Bun.file(filePath);
+    if (!(await file.exists())) {
+      set.status = 404;
+      return { error: "image not found" };
+    }
+    set.headers["content-type"] = "image/webp";
+    set.headers["cache-control"] = "public, max-age=31536000, immutable";
+    set.headers["access-control-allow-origin"] = "*";
+    return file;
+  })
+  .post(
   "/product-images",
   async ({ body, request, set }) => {
     const ctx = await buildContext({ request });

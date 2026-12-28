@@ -92,3 +92,27 @@ test("a standard MCP client discovers Cast tools and receives validated errors b
     await server.close();
   }
 });
+
+test("upload allows /product-images and rejects unknown endpoints", async () => {
+  const origin = "http://127.0.0.1:13000";
+  const prevUrl = process.env.RETALE_CAST_API_URL;
+  process.env.RETALE_CAST_API_URL = origin;
+  try {
+    const c = new RetaleClient(origin, "/tmp/unused", "synthetic-token");
+    const network: { fetch: (input: Request | string | URL, options?: RequestInit) => Promise<Response> } = globalThis;
+    spyOn(network, "fetch").mockImplementation(async (input, options) => {
+      expect(String(input)).toBe(origin + "/product-images");
+      expect(options?.method).toBe("POST");
+      expect(new Headers(options?.headers).get("authorization")).toBe("Bearer synthetic-token");
+      return Response.json({ id: "img-1", detailUrl: "/product-images/a.webp", thumbnailUrl: "/product-images/a-thumb.webp" });
+    });
+    const form = new FormData();
+    form.append("productId", "prod-1");
+    const out = await c.upload<{ id: string }>("/product-images", form);
+    expect(out.id).toBe("img-1");
+    await expect(c.upload("/unknown", form)).rejects.toThrow("Unknown Retale upload endpoint");
+  } finally {
+    if (prevUrl === undefined) delete process.env.RETALE_CAST_API_URL;
+    else process.env.RETALE_CAST_API_URL = prevUrl;
+  }
+});

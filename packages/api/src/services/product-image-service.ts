@@ -1,15 +1,25 @@
 // Product image service: catalog gallery images. Every upload is optimized
 // before it is stored — resized and re-encoded to WebP (a detail image plus a
-// small card thumbnail) so neither Blob storage nor catalog bandwidth bloats.
-// Originals are never kept. Images live on Vercel Blob; the DB holds only the
-// URLs + dimensions.
+// small card thumbnail) so neither storage nor catalog bandwidth bloats.
+// Originals are never kept. When BLOB_READ_WRITE_TOKEN is configured, WebPs go
+// to Vercel Blob; otherwise they are written to local disk under
+// PRODUCT_IMAGES_DIR and served at `/product-images/<id>.webp` so LAN-only
+// deployments (Console + POS) work without cloud storage.
 
+import { rm } from "node:fs/promises";
+import path from "node:path";
 import { del, put } from "@vercel/blob";
 import { and, asc, eq, sql } from "drizzle-orm";
 import sharp from "sharp";
 import { ulid } from "ulid";
 import { productImages, products } from "../db/schema/products.ts";
 import { db } from "../lib/db.ts";
+import {
+  ensureDir,
+  localProductImagePathFromUrl,
+  PRODUCT_IMAGE_URL_PREFIX,
+  PRODUCT_IMAGES_DIR,
+} from "../lib/uploads.ts";
 
 export type ImageErrorCode =
   | "PRODUCT_NOT_FOUND"
@@ -89,6 +99,14 @@ async function uploadWebp(buffer: Buffer, token: string): Promise<string> {
   return url;
 }
 
+/** Write one WebP buffer to local disk; returns its API-relative URL. */
+async function writeLocalWebp(buffer: Buffer, suffix = ""): Promise<string> {
+  await ensureDir(PRODUCT_IMAGES_DIR);
+  const filename = `${ulid()}${suffix}.webp`;
+  await Bun.write(path.join(PRODUCT_IMAGES_DIR, filename), buffer);
+  return `${PRODUCT_IMAGE_URL_PREFIX}${filename}`;
+}
+
 async function loadImage(id: string): Promise<ProductImage> {
   const row = await db.query.productImages.findFirst({
     where: eq(productImages.id, id),
@@ -107,7 +125,9 @@ export function listProductImages(productId: string): Promise<ProductImage[]> {
 
 /**
  * Optimize and store one gallery image for a product. The new image is
- * appended to the end of the gallery. Requires `BLOB_READ_WRITE_TOKEN`.
+ * appended to the end of the gallery. Stores to Vercel Blob when
+ * `BLOB_READ_WRITE_TOKEN` is set, or to local disk under `PRODUCT_IMAGES_DIR`
+ * otherwise.
  */
 export async function addProductImage(input: {
   productId: string;
@@ -118,26 +138,31 @@ export async function addProductImage(input: {
   });
   if (!product) throw new ImageError("PRODUCT_NOT_FOUND");
 
-  const token = process.env.BLOB_READ_WRITE_TOKEN;
-  if (!token) {
-    throw new ImageError(
-      "NOT_CONFIGURED",
-      "BLOB_READ_WRITE_TOKEN is not set — cannot store images",
-    );
-  }
-
   const processed = await processImage(input.data);
+  const token = process.env.BLOB_READ_WRITE_TOKEN;
 
   let detailUrl: string;
   let thumbnailUrl: string;
-  try {
-    detailUrl = await uploadWebp(processed.detail.buffer, token);
-    thumbnailUrl = await uploadWebp(processed.thumbnail.buffer, token);
-  } catch (e) {
-    throw new ImageError(
-      "UPLOAD_FAILED",
-      `image upload to blob failed: ${(e as Error).message}`,
-    );
+  if (token) {
+    try {
+      detailUrl = await uploadWebp(processed.detail.buffer, token);
+      thumbnailUrl = await uploadWebp(processed.thumbnail.buffer, token);
+    } catch (e) {
+      throw new ImageError(
+        "UPLOAD_FAILED",
+        `image upload to blob failed: ${(e as Error).message}`,
+      );
+    }
+  } else {
+    try {
+      detailUrl = await writeLocalWebp(processed.detail.buffer);
+      thumbnailUrl = await writeLocalWebp(processed.thumbnail.buffer, "-thumb");
+    } catch (e) {
+      throw new ImageError(
+        "UPLOAD_FAILED",
+        `could not write product image to disk: ${(e as Error).message}`,
+      );
+    }
   }
 
   // Append after the current last image.
@@ -161,16 +186,29 @@ export async function addProductImage(input: {
 }
 
 /**
- * Delete a gallery image. The Blob objects are removed best-effort — a failed
- * blob delete logs a warning but still removes the DB row, since the row is
- * the source of truth and an orphaned blob is only a minor storage cost.
+ * Delete a gallery image. Underlying local files or Blob objects are removed
+ * best-effort — a failed storage delete logs a warning but still removes the
+ * DB row, since the row is the source of truth.
  */
 export async function deleteProductImage(id: string): Promise<void> {
   const image = await loadImage(id);
-  const token = process.env.BLOB_READ_WRITE_TOKEN;
-  if (token) {
+  const localPaths = [image.detailUrl, image.thumbnailUrl]
+    .map(localProductImagePathFromUrl)
+    .filter((p): p is string => p !== null);
+  for (const filePath of localPaths) {
     try {
-      await del([image.detailUrl, image.thumbnailUrl], { token });
+      await rm(filePath, { force: true });
+    } catch (e) {
+      console.warn(`[images] local file delete failed for image ${id}: ${(e as Error).message}`);
+    }
+  }
+  const blobUrls = [image.detailUrl, image.thumbnailUrl].filter((u) =>
+    u.startsWith("http://") || u.startsWith("https://"),
+  );
+  const token = process.env.BLOB_READ_WRITE_TOKEN;
+  if (token && blobUrls.length) {
+    try {
+      await del(blobUrls, { token });
     } catch (e) {
       console.warn(`[images] blob delete failed for image ${id}: ${(e as Error).message}`);
     }

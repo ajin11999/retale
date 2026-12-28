@@ -25,6 +25,10 @@
 		file_server
 	}
 
+	handle /product-images/* {
+		reverse_proxy api:3000
+	}
+
 	handle {
 		reverse_proxy console:3000
 	}
@@ -51,18 +55,24 @@
 }
 
 # POS web/PWA — static Flutter build (bind-mounted), SPA fallback so client-side
-# routes resolve to index.html.
+# routes resolve to index.html. Local product images are proxied to the API so
+# relative `/product-images/...` URLs work same-origin on the POS web register.
 {$HOST_IP}:8081, localhost:8081 {
-	root * /srv/pos-web
-	# Flutter web's entry files (index.html, flutter_bootstrap.js, flutter.js,
-	# main.dart.js) and asset manifests are NOT content-hashed and change every
-	# build, so a heuristically-cached copy goes stale — the browser runs old
-	# code against the new assets and the app breaks until the cache is cleared.
-	# On a LAN, just revalidate everything: file_server's ETag/Last-Modified make
-	# an unchanged file a cheap 304, while a rebuilt file is always re-fetched.
-	header Cache-Control "no-cache"
-	try_files {path} /index.html
-	file_server
+	handle /product-images/* {
+		reverse_proxy api:3000
+	}
+	handle {
+		root * /srv/pos-web
+		# Flutter web's entry files (index.html, flutter_bootstrap.js, flutter.js,
+		# main.dart.js) and asset manifests are NOT content-hashed and change every
+		# build, so a heuristically-cached copy goes stale — the browser runs old
+		# code against the new assets and the app breaks until the cache is cleared.
+		# On a LAN, just revalidate everything: file_server's ETag/Last-Modified make
+		# an unchanged file a cheap 304, while a rebuilt file is always re-fetched.
+		header Cache-Control "no-cache"
+		try_files {path} /index.html
+		file_server
+	}
 }
 
 # Workshop web/PWA — static Flutter build (bind-mounted in prod, baked into the

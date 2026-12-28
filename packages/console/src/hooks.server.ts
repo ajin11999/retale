@@ -6,6 +6,8 @@ import { ensureFreshSession } from "$lib/server/session";
 // proxy and the server load functions. All GraphQL — SSR and browser — flows
 // through this hook, so an idle tab recovers transparently on its next request.
 export const handle: Handle = async ({ event, resolve }) => {
-  event.locals.accessToken = await ensureFreshSession(event.cookies);
+  if (!event.url.pathname.startsWith("/product-images/")) {
+    event.locals.accessToken = await ensureFreshSession(event.cookies);
+  }
   return resolve(event);
 };

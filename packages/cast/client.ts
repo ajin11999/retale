@@ -161,7 +161,7 @@ export class RetaleClient implements CastClient {
   }
 
   async upload<T>(path: string, form: FormData) {
-    if (!["/catalog-imports", "/invoice-memory"].includes(path)) throw new Error("Unknown Retale upload endpoint.");
+    if (!["/catalog-imports", "/invoice-memory", "/product-images"].includes(path)) throw new Error("Unknown Retale upload endpoint.");
     return apiRequest<T>(this.origin, path, {
       method: "POST", headers: { authorization: `Bearer ${await this.access()}` }, body: form,
     });

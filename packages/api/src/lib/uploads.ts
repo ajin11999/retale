@@ -20,6 +20,29 @@ export const UPLOADS_DIR = process.env.UPLOADS_DIR
  */
 export const BUSINESS_LOGO_PATH = path.join(UPLOADS_DIR, "business", "logo.png");
 
+/** URL prefix for locally-stored product gallery images. */
+export const PRODUCT_IMAGE_URL_PREFIX = "/product-images/";
+
+/** Directory holding locally-stored product gallery WebP files. */
+export const PRODUCT_IMAGES_DIR = path.join(UPLOADS_DIR, "product-images");
+
+const SAFE_WEBP_FILENAME = /^[A-Za-z0-9_-]+\.webp$/;
+
+/**
+ * Resolve a product-image filename inside PRODUCT_IMAGES_DIR, returning null
+ * if the filename is not a simple `<id>.webp` (prevents path traversal).
+ */
+export function localProductImagePath(filename: string): string | null {
+  if (!SAFE_WEBP_FILENAME.test(filename)) return null;
+  return path.join(PRODUCT_IMAGES_DIR, filename);
+}
+
+/** Extract the local disk path for a `/product-images/<file>` URL, or null. */
+export function localProductImagePathFromUrl(url: string): string | null {
+  if (!url.startsWith(PRODUCT_IMAGE_URL_PREFIX)) return null;
+  return localProductImagePath(url.slice(PRODUCT_IMAGE_URL_PREFIX.length));
+}
+
 /** Create a directory (and parents) if it does not already exist. */
 export async function ensureDir(dir: string): Promise<void> {
   await mkdir(dir, { recursive: true });

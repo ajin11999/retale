@@ -1,9 +1,25 @@
 import 'package:flutter/material.dart';
 
 import '../cache/product_cache.dart';
+import '../config/app_config.dart';
 import '../i18n/i18n_service.dart';
 import '../models/money.dart';
 import '../models/quick_picker.dart';
+
+/// Resolve a Quick Picker thumbnail URL against the configured API base when it
+/// is an API-relative path (e.g. `/product-images/<id>.webp`). Passes through
+/// values that are already absolute `http://` / `https://` URLs.
+String? resolveQuickPickerImageUrl(String? url, {String? apiUrl}) {
+  if (url == null || url.isEmpty) return null;
+  if (url.startsWith('http://') || url.startsWith('https://')) {
+    return url;
+  }
+  final base = apiUrl ?? AppConfig.instance.apiUrl;
+  if (base == null || base.isEmpty) return null;
+  final trimmed = base.replaceAll(RegExp(r'/+$'), '');
+  final path = url.startsWith('/') ? url : '/$url';
+  return '$trimmed$path';
+}
 
 class QuickPickerGrid extends StatelessWidget {
   const QuickPickerGrid({
@@ -211,7 +227,10 @@ class _QuickPickTile extends StatelessWidget {
         displayName != null && displayName.isNotEmpty
             ? displayName
             : (label == null || label.isEmpty ? name : '$name · $label');
-    final thumbnail = item.displayStyle == 'photo' ? item.thumbnailUrl : null;
+    final thumbnail =
+        item.displayStyle == 'photo'
+            ? resolveQuickPickerImageUrl(item.thumbnailUrl)
+            : null;
 
     return Card(
       margin: EdgeInsets.zero,
