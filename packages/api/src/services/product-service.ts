@@ -663,6 +663,224 @@ export async function mergeProducts(
   return getProduct(targetId);
 }
 
+/**
+ * Move selected variants from one or more source products onto an existing
+ * target product (`moveVariants`).
+ *
+ * Preserves variant IDs, SKUs, barcodes, stock, movements, order/purchase/RFQ/
+ * requisition history, vendor codes, price tiers, and interchange links.
+ * Every source product must keep at least one variant (`LAST_VARIANT`).
+ */
+export async function moveVariants(
+  targetId: string,
+  variantIds: string[],
+  labels?: { variantId: string; label: string | null }[],
+): Promise<ProductWithVariants> {
+  const uniqueVariantIds = [...new Set((variantIds ?? []).filter(Boolean))];
+  if (!uniqueVariantIds.length) {
+    throw new ProductError("INVALID_INPUT", "no variants to move");
+  }
+
+  const target = await loadProductRow(targetId);
+  if (target.kind === "bundle" || target.kind === "open_price") {
+    throw new ProductError("INVALID_INPUT", `cannot move variants into a ${target.kind} product`);
+  }
+
+  const labelMap = new Map<string, string | null>();
+  if (labels?.length) {
+    const allowed = new Set(uniqueVariantIds);
+    for (const l of labels) {
+      if (!allowed.has(l.variantId)) {
+        throw new ProductError("INVALID_INPUT", "label variant is not in variantIds");
+      }
+      labelMap.set(l.variantId, l.label?.trim() || null);
+    }
+  }
+
+  const initialRows = await db
+    .select()
+    .from(productVariants)
+    .where(inArray(productVariants.id, uniqueVariantIds));
+  if (initialRows.length !== uniqueVariantIds.length) {
+    throw new ProductError("VARIANT_NOT_FOUND");
+  }
+  for (const v of initialRows) {
+    if (v.productId === targetId) {
+      throw new ProductError("INVALID_INPUT", "variant already belongs to target product");
+    }
+  }
+
+  const sourceIds = [...new Set(initialRows.map((v) => v.productId))];
+  for (const sid of sourceIds) {
+    const s = await loadProductRow(sid);
+    if (s.kind === "bundle" || s.kind === "open_price") {
+      throw new ProductError("INVALID_INPUT", `cannot move variants from a ${s.kind} product (${s.name})`);
+    }
+    if (s.kind !== target.kind) {
+      throw new ProductError("INVALID_INPUT", `kind mismatch: ${s.name} is ${s.kind}, target is ${target.kind}`);
+    }
+    if (s.priceMode !== target.priceMode) {
+      throw new ProductError("INVALID_INPUT", `price mode mismatch: ${s.name} is ${s.priceMode}, target is ${target.priceMode}`);
+    }
+  }
+
+  await db.transaction(async (tx) => {
+    const affectedProductIds = [targetId, ...sourceIds];
+    const locked = await tx
+      .select()
+      .from(productVariants)
+      .where(inArray(productVariants.productId, affectedProductIds))
+      .for("update");
+
+    const lockedById = new Map(locked.map((v) => [v.id, v]));
+    const moveSet = new Set(uniqueVariantIds);
+    const toMove: Variant[] = [];
+    for (const vid of uniqueVariantIds) {
+      const v = lockedById.get(vid);
+      if (!v) throw new ProductError("VARIANT_NOT_FOUND");
+      if (v.productId === targetId) {
+        throw new ProductError("INVALID_INPUT", "variant already belongs to target product");
+      }
+      toMove.push(v);
+    }
+
+    // Ensure every source product keeps at least one remaining variant.
+    const countsBySource = new Map<string, number>();
+    for (const v of locked) {
+      if (v.productId !== targetId && !moveSet.has(v.id)) {
+        countsBySource.set(v.productId, (countsBySource.get(v.productId) ?? 0) + 1);
+      }
+    }
+    for (const sid of sourceIds) {
+      if ((countsBySource.get(sid) ?? 0) < 1) {
+        throw new ProductError(
+          "LAST_VARIANT",
+          "cannot move the last variant out of a product — use mergeProducts instead",
+        );
+      }
+    }
+
+    let variantCursor = locked
+      .filter((v) => v.productId === targetId)
+      .reduce((m, v) => Math.max(m, v.sortOrder), 0);
+
+    toMove.sort((a, b) => a.sortOrder - b.sortOrder || a.id.localeCompare(b.id));
+    for (const v of toMove) {
+      const patch: { productId: string; sortOrder: number; label?: string | null } = {
+        productId: targetId,
+        sortOrder: ++variantCursor,
+      };
+      if (labelMap.has(v.id)) patch.label = labelMap.get(v.id) ?? null;
+      await tx.update(productVariants).set(patch).where(eq(productVariants.id, v.id));
+    }
+  });
+
+  return getProduct(targetId);
+}
+
+/**
+ * Split selected variants off a source product into a brand-new sibling product
+ * (`splitProduct`) that inherits category, tax, vendor, and pricing settings.
+ *
+ * Preserves variant IDs, stock, movements, and purchasing/sales history.
+ * Source product must retain at least one variant (`LAST_VARIANT`).
+ */
+export async function splitProduct(input: {
+  sourceId: string;
+  name: string;
+  publicName?: string | null;
+  variantIds: string[];
+  labels?: { variantId: string; label: string | null }[];
+  createdByUserId: string;
+}): Promise<ProductWithVariants> {
+  const name = input.name?.trim();
+  if (!name) throw new ProductError("INVALID_INPUT", "name is required");
+
+  const uniqueVariantIds = [...new Set((input.variantIds ?? []).filter(Boolean))];
+  if (!uniqueVariantIds.length) {
+    throw new ProductError("INVALID_INPUT", "no variants to split");
+  }
+
+  const source = await loadProductRow(input.sourceId);
+  if (source.kind === "bundle" || source.kind === "open_price") {
+    throw new ProductError("INVALID_INPUT", `cannot split a ${source.kind} product`);
+  }
+
+  const labelMap = new Map<string, string | null>();
+  if (input.labels?.length) {
+    const allowed = new Set(uniqueVariantIds);
+    for (const l of input.labels) {
+      if (!allowed.has(l.variantId)) {
+        throw new ProductError("INVALID_INPUT", "label variant is not in variantIds");
+      }
+      labelMap.set(l.variantId, l.label?.trim() || null);
+    }
+  }
+
+  const newProductId = ulid();
+
+  await db.transaction(async (tx) => {
+    const sourceVariants = await tx
+      .select()
+      .from(productVariants)
+      .where(eq(productVariants.productId, input.sourceId))
+      .for("update");
+
+    const sourceById = new Map(sourceVariants.map((v) => [v.id, v]));
+    const toMove: Variant[] = [];
+    for (const vid of uniqueVariantIds) {
+      const v = sourceById.get(vid);
+      if (!v) {
+        const existsElsewhere = await tx
+          .select({ id: productVariants.id })
+          .from(productVariants)
+          .where(eq(productVariants.id, vid))
+          .limit(1);
+        if (!existsElsewhere[0]) throw new ProductError("VARIANT_NOT_FOUND");
+        throw new ProductError("INVALID_INPUT", "variant does not belong to source product");
+      }
+      toMove.push(v);
+    }
+
+    if (sourceVariants.length - toMove.length < 1) {
+      throw new ProductError(
+        "LAST_VARIANT",
+        "cannot split all variants out of a product — rename it instead",
+      );
+    }
+
+    await tx.insert(products).values({
+      id: newProductId,
+      name,
+      publicName: input.publicName?.trim() || null,
+      description: source.description,
+      kind: source.kind,
+      categoryId: source.categoryId,
+      taxRateBps: source.taxRateBps,
+      priceMode: source.priceMode,
+      minQty: source.minQty,
+      minMarginBps: source.minMarginBps,
+      costRatioBps: source.costRatioBps,
+      primaryVendorId: source.primaryVendorId,
+      replenishMonitored: source.replenishMonitored,
+      createdByUserId: input.createdByUserId,
+    });
+
+    toMove.sort((a, b) => a.sortOrder - b.sortOrder || a.id.localeCompare(b.id));
+    for (let i = 0; i < toMove.length; i++) {
+      const v = toMove[i]!;
+      const patch: { productId: string; sortOrder: number; label?: string | null } = {
+        productId: newProductId,
+        sortOrder: i,
+      };
+      if (labelMap.has(v.id)) patch.label = labelMap.get(v.id) ?? null;
+      await tx.update(productVariants).set(patch).where(eq(productVariants.id, v.id));
+    }
+  });
+
+  return getProduct(newProductId);
+}
+
 export async function addVariant(
   productId: string,
   input: VariantInput,

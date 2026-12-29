@@ -18,7 +18,9 @@ import {
   createProduct,
   getProduct,
   mergeProducts,
+  moveVariants,
   ProductError,
+  splitProduct,
   type ProductErrorCode,
 } from "./product-service.ts";
 
@@ -234,5 +236,219 @@ describe("mergeProducts", () => {
     });
     await expectError(mergeProducts(bundleTarget.id, [plain.id]), "INVALID_INPUT");
     await expectError(mergeProducts(plain.id, [bundleTarget.id]), "INVALID_INPUT");
+  });
+});
+
+describe("moveVariants", () => {
+  test("moves a subset of variants to target, applies labels, and keeps stock + source intact", async () => {
+    const target = await createProduct({
+      name: "Bearing Cone \\ BBC",
+      priceMode: "tax_exclusive",
+      variants: [{ sku: `T-${ulid().slice(-6)}`, label: "42423BZ090", priceMinor: 45 }],
+      createdByUserId: userId,
+    });
+    const source = await createProduct({
+      name: "Automotive Bearing \\ BBC",
+      priceMode: "tax_exclusive",
+      variants: [
+        { sku: `S1-${ulid().slice(-6)}`, label: "DAC 3873", priceMinor: 120, sortOrder: 0 },
+        { sku: `S2-${ulid().slice(-6)}`, label: "Cone C035", barcode: "BC-C035", priceMinor: 30, sortOrder: 1 },
+      ],
+      createdByUserId: userId,
+    });
+    const coneVariantId = source.variants.find((v) => v.label === "Cone C035")!.id;
+    await db.insert(stockLocations).values({
+      id: ulid(),
+      variantId: coneVariantId,
+      locationId: null,
+      qty: 9,
+    });
+
+    const updatedTarget = await moveVariants(target.id, [coneVariantId], [
+      { variantId: coneVariantId, label: "C035 (Carry)" },
+    ]);
+
+    expect(updatedTarget.variants).toHaveLength(2);
+    const moved = updatedTarget.variants.find((v) => v.id === coneVariantId);
+    expect(moved?.productId).toBe(target.id);
+    expect(moved?.label).toBe("C035 (Carry)");
+    expect(moved?.barcode).toBe("BC-C035");
+
+    // Stock travels with the moved variant ID untouched.
+    const stock = await db
+      .select()
+      .from(stockLocations)
+      .where(eq(stockLocations.variantId, coneVariantId));
+    expect(stock).toHaveLength(1);
+    expect(stock[0]?.qty).toBe(9);
+
+    // Source retains its remaining variant.
+    const updatedSource = await getProduct(source.id);
+    expect(updatedSource.variants).toHaveLength(1);
+    expect(updatedSource.variants[0]?.label).toBe("DAC 3873");
+  });
+
+  test("rejects moving the last variant out of a source product", async () => {
+    const target = await seedTarget();
+    const single = await createProduct({
+      name: "Single Variant Product",
+      priceMode: "tax_exclusive",
+      variants: [{ priceMinor: 50 }],
+      createdByUserId: userId,
+    });
+    await expectError(moveVariants(target.id, [single.variants[0]!.id]), "LAST_VARIANT");
+  });
+
+  test("rejects priceMode / kind mismatches, self-target, unknown variant, and bundle products", async () => {
+    const target = await seedTarget();
+    const otherMode = await createProduct({
+      name: "Tax Inclusive Product",
+      priceMode: "tax_inclusive",
+      variants: [{ priceMinor: 10 }, { priceMinor: 20 }],
+      createdByUserId: userId,
+    });
+    const bundle = await createProduct({
+      name: "Bundle Product",
+      kind: "bundle",
+      priceMode: "tax_exclusive",
+      variants: [{ priceMinor: 10 }, { priceMinor: 20 }],
+      createdByUserId: userId,
+    });
+
+    await expectError(moveVariants(target.id, []), "INVALID_INPUT");
+    await expectError(moveVariants(target.id, [target.variants[0]!.id]), "INVALID_INPUT");
+    await expectError(moveVariants(target.id, [otherMode.variants[0]!.id]), "INVALID_INPUT");
+    await expectError(moveVariants(target.id, [bundle.variants[0]!.id]), "INVALID_INPUT");
+    await expectError(moveVariants(target.id, [ulid()]), "VARIANT_NOT_FOUND");
+  });
+});
+
+describe("splitProduct", () => {
+  test("splits selected variants into a new sibling product inheriting settings and preserving stock", async () => {
+    const source = await createProduct({
+      name: "Drive Chain \\ SSS",
+      description: "SSS heavy-duty chains",
+      priceMode: "tax_exclusive",
+      taxRateBps: 1100,
+      minQty: 2,
+      minMarginBps: 2500,
+      replenishMonitored: true,
+      variants: [
+        { sku: `HSBT-${ulid().slice(-6)}`, label: "HSBT 120L", priceMinor: 265, sortOrder: 0 },
+        { sku: `SB1-${ulid().slice(-6)}`, label: "SB 110L", barcode: "SSS-SB-110", priceMinor: 190, sortOrder: 1 },
+        { sku: `SB2-${ulid().slice(-6)}`, label: "SB 130L", priceMinor: 220, sortOrder: 2 },
+      ],
+      createdByUserId: userId,
+    });
+    const sb1Id = source.variants.find((v) => v.label === "SB 110L")!.id;
+    const sb2Id = source.variants.find((v) => v.label === "SB 130L")!.id;
+    await db.insert(stockLocations).values({
+      id: ulid(),
+      variantId: sb1Id,
+      locationId: null,
+      qty: 4,
+    });
+
+    const created = await splitProduct({
+      sourceId: source.id,
+      name: "Drive Chain \\ SSS SB",
+      publicName: "SSS 428 SB Drive Chain",
+      variantIds: [sb1Id, sb2Id],
+      labels: [
+        { variantId: sb1Id, label: "110L" },
+        { variantId: sb2Id, label: "130L" },
+      ],
+      createdByUserId: userId,
+    });
+
+    expect(created.id).not.toBe(source.id);
+    expect(created.name).toBe("Drive Chain \\ SSS SB");
+    expect(created.publicName).toBe("SSS 428 SB Drive Chain");
+    expect(created.description).toBe("SSS heavy-duty chains");
+    expect(created.priceMode).toBe("tax_exclusive");
+    expect(created.taxRateBps).toBe(1100);
+    expect(created.minQty).toBe(2);
+    expect(created.minMarginBps).toBe(2500);
+    expect(created.replenishMonitored).toBe(true);
+    const sorted = [...created.variants].sort((a, b) => a.sortOrder - b.sortOrder);
+    expect(sorted.map((v) => v.id)).toEqual([sb1Id, sb2Id]);
+    expect(sorted.map((v) => v.label)).toEqual(["110L", "130L"]);
+    expect(sorted[0]?.barcode).toBe("SSS-SB-110");
+
+    // Stock travels with the split variant ID untouched.
+    const stock = await db
+      .select()
+      .from(stockLocations)
+      .where(eq(stockLocations.variantId, sb1Id));
+    expect(stock).toHaveLength(1);
+    expect(stock[0]?.qty).toBe(4);
+
+    // Source product keeps the remaining variant.
+    const remainingSource = await getProduct(source.id);
+    expect(remainingSource.variants).toHaveLength(1);
+    expect(remainingSource.variants[0]?.label).toBe("HSBT 120L");
+  });
+
+  test("rejects splitting all variants, empty inputs, foreign variants, and bundles", async () => {
+    const source = await createProduct({
+      name: "Drive Chain \\ SSS",
+      priceMode: "tax_exclusive",
+      variants: [{ priceMinor: 100 }, { priceMinor: 200 }],
+      createdByUserId: userId,
+    });
+    const other = await seedTarget();
+    const bundle = await createProduct({
+      name: "Bundle",
+      kind: "bundle",
+      priceMode: "tax_exclusive",
+      variants: [{ priceMinor: 100 }, { priceMinor: 200 }],
+      createdByUserId: userId,
+    });
+
+    await expectError(
+      splitProduct({
+        sourceId: source.id,
+        name: "All Out",
+        variantIds: source.variants.map((v) => v.id),
+        createdByUserId: userId,
+      }),
+      "LAST_VARIANT",
+    );
+    await expectError(
+      splitProduct({
+        sourceId: source.id,
+        name: "   ",
+        variantIds: [source.variants[0]!.id],
+        createdByUserId: userId,
+      }),
+      "INVALID_INPUT",
+    );
+    await expectError(
+      splitProduct({
+        sourceId: source.id,
+        name: "Foreign",
+        variantIds: [other.variants[0]!.id],
+        createdByUserId: userId,
+      }),
+      "INVALID_INPUT",
+    );
+    await expectError(
+      splitProduct({
+        sourceId: source.id,
+        name: "Missing",
+        variantIds: [ulid()],
+        createdByUserId: userId,
+      }),
+      "VARIANT_NOT_FOUND",
+    );
+    await expectError(
+      splitProduct({
+        sourceId: bundle.id,
+        name: "Split Bundle",
+        variantIds: [bundle.variants[0]!.id],
+        createdByUserId: userId,
+      }),
+      "INVALID_INPUT",
+    );
   });
 });

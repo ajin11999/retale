@@ -19,6 +19,7 @@ import { db } from "../lib/db.ts";
 import { schema } from "./index.ts";
 import { createCustomer } from "../services/customer-service.ts";
 import { createCustomerSale } from "../services/order-service.ts";
+import { createProduct } from "../services/product-service.ts";
 import { createCatalogItem } from "../services/vendor-catalog-service.ts";
 import { createVendor } from "../services/vendor-service.ts";
 
@@ -32,6 +33,8 @@ async function wipe(): Promise<void> {
     "user_two_factor", "users",
     "order_payments", "order_items", "orders",
     "customer_ledger", "customer_prices", "customers",
+    "stock_locations", "product_images", "product_price_tiers",
+    "bundle_components", "product_variants", "product_alerts", "products",
   ]) {
     await db.execute(sql.raw(`DELETE FROM \`${t}\``));
   }
@@ -288,5 +291,72 @@ describe("RFQ draft targetUnitCostMinor and vendor catalog reads", () => {
 
     const denied = await run(query, await viewerWith(["order.create_pos"]), { vendorId: vendor.id });
     expect(errorCode(denied)).toBe("FORBIDDEN");
+  });
+
+  test("splitProduct and moveVariants enforce permissions and preserve variant IDs", async () => {
+    const ownerId = await seedEnrolledUser();
+    const source = await createProduct({
+      name: "Drive Chain \\ SSS",
+      priceMode: "tax_exclusive",
+      variants: [
+        { label: "HSBT 120L", priceMinor: 265 },
+        { label: "SB 110L", priceMinor: 190 },
+        { label: "HMX 140L", priceMinor: 475 },
+      ],
+      createdByUserId: ownerId,
+    });
+    const sbId = source.variants[1]!.id;
+    const hmxId = source.variants[2]!.id;
+
+    // splitProduct requires both product.create and product.edit
+    const editOnly = await viewerWith(["product.edit"]);
+    const splitDenied = await run(
+      `mutation Split($sourceId: ID!, $name: String!, $variantIds: [ID!]!) {
+        splitProduct(sourceId: $sourceId, name: $name, variantIds: $variantIds) { id name variants { id label } }
+      }`,
+      editOnly,
+      { sourceId: source.id, name: "Drive Chain \\ SSS SB", variantIds: [sbId] },
+    );
+    expect(errorCode(splitDenied)).toBe("FORBIDDEN");
+
+    const editorCreator = await viewerWith(["product.create", "product.edit"]);
+    const splitRes = await run(
+      `mutation Split($sourceId: ID!, $name: String!, $variantIds: [ID!]!, $labels: [VariantLabelOverride!]) {
+        splitProduct(sourceId: $sourceId, name: $name, variantIds: $variantIds, labels: $labels) {
+          id name variants { id label }
+        }
+      }`,
+      editorCreator,
+      {
+        sourceId: source.id,
+        name: "Drive Chain \\ SSS SB",
+        variantIds: [sbId],
+        labels: [{ variantId: sbId, label: "110L" }],
+      },
+    );
+    expect(splitRes.errors).toBeUndefined();
+    const splitProd = (splitRes.data as { splitProduct: { id: string; name: string; variants: { id: string; label: string | null }[] } }).splitProduct;
+    expect(splitProd.name).toBe("Drive Chain \\ SSS SB");
+    expect(splitProd.variants).toEqual([{ id: sbId, label: "110L" }]);
+
+    // moveVariants requires product.edit and rejects unpermitted viewers
+    const moveDenied = await run(
+      `mutation Move($targetId: ID!, $variantIds: [ID!]!) {
+        moveVariants(targetId: $targetId, variantIds: $variantIds) { id variants { id } }
+      }`,
+      await viewerWith(["order.create_pos"]),
+      { targetId: splitProd.id, variantIds: [hmxId] },
+    );
+    expect(errorCode(moveDenied)).toBe("FORBIDDEN");
+
+    const moveRes = await run(
+      `mutation Move($targetId: ID!, $variantIds: [ID!]!) {
+        moveVariants(targetId: $targetId, variantIds: $variantIds) { id variants { id label } }
+      }`,
+      editOnly,
+      { targetId: splitProd.id, variantIds: [hmxId] },
+    );
+    expect(moveRes.errors).toBeUndefined();
+    expect((moveRes.data as { moveVariants: { variants: { id: string }[] } }).moveVariants.variants.map((v) => v.id)).toEqual([sbId, hmxId]);
   });
 });

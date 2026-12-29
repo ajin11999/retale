@@ -201,6 +201,20 @@ export const typeDefs = /* GraphQL */ `
       sourceIds: [ID!]!
       labels: [VariantLabelOverride!]
     ): Product!
+    "Move selected variants from one or more source products onto an existing target product, preserving variant IDs, stock, and history. Every source must retain at least one variant. Requires product.edit."
+    moveVariants(
+      targetId: ID!
+      variantIds: [ID!]!
+      labels: [VariantLabelOverride!]
+    ): Product!
+    "Split selected variants off a source product into a new sibling product inheriting category, tax, vendor, and pricing settings, preserving variant IDs, stock, and history. Source must retain at least one variant. Requires product.create + product.edit."
+    splitProduct(
+      sourceId: ID!
+      name: String!
+      publicName: String
+      variantIds: [ID!]!
+      labels: [VariantLabelOverride!]
+    ): Product!
 
     addVariant(productId: ID!, variant: VariantInput!): ProductVariant!
     updateVariant(
@@ -492,6 +506,58 @@ export const resolvers = {
             label: l.label ?? null,
           })),
         );
+      } catch (e) {
+        asGraphQLError(e);
+      }
+    },
+    moveVariants: async (
+      _: unknown,
+      args: {
+        targetId: string;
+        variantIds: string[];
+        labels?: { variantId: string; label?: string | null }[] | null;
+      },
+      ctx: GraphQLContext,
+    ) => {
+      await requirePermission(ctx, "product.edit");
+      try {
+        return await products.moveVariants(
+          args.targetId,
+          args.variantIds,
+          (args.labels ?? undefined)?.map((l) => ({
+            variantId: l.variantId,
+            label: l.label ?? null,
+          })),
+        );
+      } catch (e) {
+        asGraphQLError(e);
+      }
+    },
+    splitProduct: async (
+      _: unknown,
+      args: {
+        sourceId: string;
+        name: string;
+        publicName?: string | null;
+        variantIds: string[];
+        labels?: { variantId: string; label?: string | null }[] | null;
+      },
+      ctx: GraphQLContext,
+    ) => {
+      const viewer = await requirePermission(ctx, "product.create");
+      await requirePermission(ctx, "product.edit");
+      try {
+        return await products.splitProduct({
+          sourceId: args.sourceId,
+          name: args.name,
+          publicName: args.publicName ?? null,
+          variantIds: args.variantIds,
+          labels: (args.labels ?? undefined)?.map((l) => ({
+            variantId: l.variantId,
+            label: l.label ?? null,
+          })),
+          createdByUserId: viewer.userId,
+        });
       } catch (e) {
         asGraphQLError(e);
       }
