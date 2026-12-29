@@ -8,6 +8,7 @@ import 'package:retale_pos/graphql/graphql_service.dart';
 import 'package:retale_pos/i18n/i18n_service.dart';
 import 'package:retale_pos/models/pos.dart';
 import 'package:retale_pos/screens/register_screen.dart';
+import 'package:retale_pos/theme/pos_theme.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 const _posId = 'counter-1';
@@ -238,5 +239,135 @@ void main() {
     expect(await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown), isTrue);
     await tester.pumpAndSettle();
     expect(searchFocus.hasFocus, isFalse);
+  });
+
+  testWidgets('applies unified shadowless outlined style to quick picker, cart rail, and cart buttons', (
+    tester,
+  ) async {
+    GraphQLService.instance.rebuild(
+      transport: Link.function((request, [forward]) {
+        final Map<String, dynamic> data;
+        if (request.variables.containsKey('posSessionId')) {
+          data = {
+            '__typename': 'Query',
+            'posQuickPicker': {
+              '__typename': 'QuickPickerConfig',
+              'posId': _posId,
+              'groups': [
+                {
+                  '__typename': 'QuickPickGroup',
+                  'key': 'top_daily',
+                  'labelEn': 'Top Daily',
+                  'labelId': 'Terlaris',
+                  'sections': <Map<String, dynamic>>[],
+                  'items': [
+                    {
+                      '__typename': 'QuickPickItem',
+                      'variantId': 'bolt-25',
+                      'displayStyle': 'badge',
+                      'tileLabel': null,
+                      'variant': {
+                        '__typename': 'QuickPickVariant',
+                        'productName': 'Flange bolt',
+                        'label': '25 mm',
+                        'priceMinor': 500,
+                        'thumbnailUrl': null,
+                      },
+                    },
+                  ],
+                },
+              ],
+            },
+          };
+        } else {
+          data = {'__typename': 'Query', 'products': _catalog};
+        }
+        return Stream.value(Response(data: data, response: {'data': data}));
+      }),
+    );
+
+    final theme = PosTheme.light();
+    expect(theme.cardTheme.elevation, 0);
+    expect(theme.appBarTheme.elevation, 0);
+
+    await tester.binding.setSurfaceSize(const Size(1366, 768));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: theme,
+        home: RegisterScreen(
+          session: PosSession(
+            id: _sessionId,
+            posId: _posId,
+            openingCashMinor: 0,
+            openedAt: '2026-12-29T00:00:00Z',
+            closedAt: null,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Quick picker card: compact, shadowless, outlined with shared radius.
+    final tileFinder = find.byKey(const ValueKey('bolt-25'));
+    expect(tileFinder, findsOneWidget);
+    expect(tester.getRect(tileFinder).height, lessThanOrEqualTo(92));
+    final card = tester.widget<Card>(
+      find.descendant(of: tileFinder, matching: find.byType(Card)),
+    );
+    expect(card.elevation, 0);
+    expect(card.shadowColor, Colors.transparent);
+    final cardShape = card.shape as RoundedRectangleBorder;
+    expect(cardShape.borderRadius, PosTheme.borderRadius);
+    expect(cardShape.side, isNot(BorderSide.none));
+
+    // Side cart rail: outlined cart tab + outlined New Cart button.
+    final cartRail = find.byKey(const ValueKey('register-cart-rail'));
+    final c1Material = tester.widget<Material>(
+      find.ancestor(
+        of: find.descendant(of: cartRail, matching: find.text('C1')),
+        matching: find.byType(Material),
+      ).first,
+    );
+    final c1Shape = c1Material.shape as RoundedRectangleBorder;
+    expect(c1Shape.borderRadius, PosTheme.borderRadius);
+    expect(c1Shape.side, isNot(BorderSide.none));
+
+    final newCartButton = tester.widget<OutlinedButton>(
+      find.descendant(of: cartRail, matching: find.byType(OutlinedButton)),
+    );
+    final newCartShape =
+        newCartButton.style?.shape?.resolve({}) as RoundedRectangleBorder;
+    expect(newCartShape.borderRadius, PosTheme.borderRadius);
+
+    // Cart buttons: flat and unified corner radius.
+    final cartPane = find.byKey(const ValueKey('register-cart-pane'));
+    final chargeWidget = tester.widget<ButtonStyleButton>(
+      find.ancestor(
+        of: find.descendant(
+          of: cartPane,
+          matching: find.text('Charge (Ctrl+/)'),
+        ),
+        matching: find.byWidgetPredicate((w) => w is ButtonStyleButton),
+      ).first,
+    );
+    final returnWidget = tester.widget<ButtonStyleButton>(
+      find.ancestor(
+        of: find.descendant(of: cartPane, matching: find.text('Return')),
+        matching: find.byWidgetPredicate((w) => w is ButtonStyleButton),
+      ).first,
+    );
+    expect(chargeWidget.style?.elevation?.resolve({}), 0);
+    expect(
+      (chargeWidget.style?.shape?.resolve({}) as RoundedRectangleBorder)
+          .borderRadius,
+      PosTheme.borderRadius,
+    );
+    expect(returnWidget.style?.elevation?.resolve({}), 0);
+    expect(
+      (returnWidget.style?.shape?.resolve({}) as RoundedRectangleBorder)
+          .borderRadius,
+      PosTheme.borderRadius,
+    );
   });
 }

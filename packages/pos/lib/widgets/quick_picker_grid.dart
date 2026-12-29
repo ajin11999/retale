@@ -5,6 +5,7 @@ import '../config/app_config.dart';
 import '../i18n/i18n_service.dart';
 import '../models/money.dart';
 import '../models/quick_picker.dart';
+import '../theme/pos_theme.dart';
 
 /// Resolve a Quick Picker thumbnail URL against the configured API base when it
 /// is an API-relative path (e.g. `/product-images/<id>.webp`). Passes through
@@ -46,21 +47,55 @@ class QuickPickerGrid extends StatelessWidget {
     final group = groups.firstWhere((group) => group.key == selectedKey);
     final locale = I18nService.instance.currentLocale;
     final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12),
+          padding: const EdgeInsets.fromLTRB(10, 4, 10, 2),
           child: ConstrainedBox(
-            constraints: const BoxConstraints(maxHeight: 108),
+            constraints: const BoxConstraints(maxHeight: 84),
             child: SingleChildScrollView(
               primary: false,
               child: Wrap(
-                spacing: 8,
+                spacing: 6,
+                runSpacing: 4,
                 children: [
                   for (final tab in groups)
                     ChoiceChip(
+                      elevation: 0,
+                      pressElevation: 0,
+                      visualDensity: const VisualDensity(
+                        horizontal: -2,
+                        vertical: -3,
+                      ),
+                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 0,
+                      ),
+                      labelPadding: const EdgeInsets.symmetric(horizontal: 4),
+                      backgroundColor: scheme.surface,
+                      selectedColor: PosTheme.activeFill(scheme),
+                      side: PosTheme.borderSide(
+                        scheme,
+                        active: tab.key == selectedKey,
+                      ),
+                      shape: const RoundedRectangleBorder(
+                        borderRadius: PosTheme.borderRadius,
+                      ),
+                      labelStyle: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight:
+                            tab.key == selectedKey
+                                ? FontWeight.w600
+                                : FontWeight.w500,
+                        color:
+                            tab.key == selectedKey
+                                ? scheme.onPrimaryContainer
+                                : scheme.onSurface,
+                      ),
                       label: Text(tab.labelFor(locale)),
                       selected: tab.key == selectedKey,
                       onSelected: (_) => onGroupSelected(tab.key),
@@ -73,14 +108,15 @@ class QuickPickerGrid extends StatelessWidget {
         ),
         if (group.items.isNotEmpty)
           Padding(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+            padding: const EdgeInsets.fromLTRB(10, 2, 10, 2),
             child: Text(
               [
                 if (usingSavedLayout) tr('register.quickPickerSavedLayout'),
                 tr('register.quickPickerStockSource'),
               ].join(' · '),
               style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
+                fontSize: 11,
+                color: scheme.onSurfaceVariant,
               ),
             ),
           ),
@@ -91,7 +127,7 @@ class QuickPickerGrid extends StatelessWidget {
                   : LayoutBuilder(
                     builder: (context, constraints) {
                       final columns =
-                          ((constraints.maxWidth - 16) ~/ 176)
+                          ((constraints.maxWidth - 16) ~/ 164)
                               .clamp(1, 6)
                               .toInt();
                       final scaledText = MediaQuery.textScalerOf(
@@ -101,11 +137,11 @@ class QuickPickerGrid extends StatelessWidget {
                           SliverGridDelegateWithFixedCrossAxisCount(
                             crossAxisCount: columns,
                             mainAxisExtent:
-                                120 +
+                                86 +
                                 (scaledText - 16).clamp(0.0, 32.0).toDouble() *
-                                    4,
-                            crossAxisSpacing: 8,
-                            mainAxisSpacing: 8,
+                                    3.5,
+                            crossAxisSpacing: 6,
+                            mainAxisSpacing: 6,
                           );
                       final assignedIds = {
                         for (final section in group.sections)
@@ -145,10 +181,10 @@ class QuickPickerGrid extends StatelessWidget {
                               SliverToBoxAdapter(
                                 child: Padding(
                                   padding: const EdgeInsets.fromLTRB(
-                                    12,
-                                    8,
-                                    12,
-                                    0,
+                                    10,
+                                    6,
+                                    10,
+                                    2,
                                   ),
                                   child: Semantics(
                                     header: true,
@@ -158,16 +194,21 @@ class QuickPickerGrid extends StatelessWidget {
                                       children: [
                                         Text(
                                           label,
-                                          style: theme.textTheme.titleSmall,
+                                          style: theme.textTheme.labelMedium
+                                              ?.copyWith(
+                                                fontWeight: FontWeight.w700,
+                                                color: scheme.onSurfaceVariant,
+                                              ),
                                         ),
-                                        const Divider(),
+                                        const SizedBox(height: 3),
+                                        const Divider(height: 1),
                                       ],
                                     ),
                                   ),
                                 ),
                               ),
                             SliverPadding(
-                              padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+                              padding: const EdgeInsets.fromLTRB(10, 4, 10, 8),
                               sliver: SliverGrid.builder(
                                 gridDelegate: gridDelegate,
                                 itemCount: row.items.length,
@@ -232,17 +273,30 @@ class _QuickPickTile extends StatelessWidget {
             ? resolveQuickPickerImageUrl(item.thumbnailUrl)
             : null;
 
+    final inCart = quantity > 0;
+    final disabled = onTap == null;
+
     return Card(
+      elevation: 0,
+      shadowColor: Colors.transparent,
+      surfaceTintColor: Colors.transparent,
       margin: EdgeInsets.zero,
       color:
-          onTap == null
-              ? scheme.surfaceContainerHighest
-              : scheme.surfaceContainerLow,
+          disabled
+              ? scheme.surfaceContainerLow
+              : inCart
+              ? PosTheme.activeFill(scheme)
+              : scheme.surface,
+      shape: PosTheme.outlinedShape(
+        scheme,
+        active: inCart && !disabled,
+        disabled: disabled,
+      ),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.all(10),
+          padding: const EdgeInsets.all(7),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -252,16 +306,19 @@ class _QuickPickTile extends StatelessWidget {
                   children: [
                     if (thumbnail != null && thumbnail.isNotEmpty)
                       Padding(
-                        padding: const EdgeInsets.only(right: 8),
-                        child: Image.network(
-                          thumbnail,
-                          width: 44,
-                          height: 34,
-                          fit: BoxFit.contain,
-                          excludeFromSemantics: true,
-                          errorBuilder:
-                              (context, error, stack) =>
-                                  const SizedBox.shrink(),
+                        padding: const EdgeInsets.only(right: 6),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(4),
+                          child: Image.network(
+                            thumbnail,
+                            width: 36,
+                            height: 28,
+                            fit: BoxFit.contain,
+                            excludeFromSemantics: true,
+                            errorBuilder:
+                                (context, error, stack) =>
+                                    const SizedBox.shrink(),
+                          ),
                         ),
                       ),
                     Expanded(
@@ -269,51 +326,81 @@ class _QuickPickTile extends StatelessWidget {
                         title,
                         maxLines: 3,
                         overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.bold,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          height: 1.2,
+                          color:
+                              disabled
+                                  ? scheme.onSurfaceVariant
+                                  : scheme.onSurface,
                         ),
                       ),
                     ),
-                    if (quantity > 0)
+                    if (inCart)
                       Padding(
                         padding: const EdgeInsets.only(left: 4),
-                        child: Text(
-                          '×$quantity',
-                          semanticsLabel: tr('register.quickPickerInCart', {
-                            'count': quantity,
-                          }),
-                          style: theme.textTheme.labelLarge?.copyWith(
-                            color: scheme.primary,
-                            fontWeight: FontWeight.bold,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 5,
+                            vertical: 1,
+                          ),
+                          decoration: BoxDecoration(
+                            color: scheme.primaryContainer,
+                            borderRadius: BorderRadius.circular(4),
+                            border: Border.all(
+                              color: scheme.primary.withValues(alpha: 0.45),
+                            ),
+                          ),
+                          child: Text(
+                            '×$quantity',
+                            semanticsLabel: tr('register.quickPickerInCart', {
+                              'count': quantity,
+                            }),
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: scheme.onPrimaryContainer,
+                              fontWeight: FontWeight.w700,
+                              height: 1.2,
+                            ),
                           ),
                         ),
                       ),
                   ],
                 ),
               ),
+              const SizedBox(height: 2),
               Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Expanded(
+                  Flexible(
                     child: Text(
                       'Rp ${Money.format(price)}',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.titleSmall?.copyWith(
+                      style: TextStyle(
+                        fontSize: 12.5,
                         fontWeight: FontWeight.bold,
+                        color:
+                            disabled
+                                ? scheme.onSurfaceVariant
+                                : scheme.onSurface,
                       ),
                     ),
                   ),
-                  const SizedBox(width: 4),
+                  const SizedBox(width: 6),
                   Flexible(
                     child: Text(
-                      onTap == null || stock == null
+                      disabled || stock == null
                           ? tr('register.quickPickerSkuUnavailable')
                           : tr('register.quickPickerStock', {
                             'count': Money.format(stock),
                           }),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.labelSmall?.copyWith(
+                      textAlign: TextAlign.right,
+                      style: TextStyle(
+                        fontSize: 11,
                         color: scheme.onSurfaceVariant,
                       ),
                     ),

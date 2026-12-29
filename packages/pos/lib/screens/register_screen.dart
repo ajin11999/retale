@@ -23,6 +23,7 @@ import '../receipt/receipt_service.dart';
 import '../receipt/send_receipt_dialog.dart';
 import '../sync/connectivity.dart';
 import '../sync/sync_service.dart';
+import '../theme/pos_theme.dart';
 import '../widgets/common.dart';
 import '../widgets/language_selector_button.dart';
 import '../widgets/order_dump_dialog.dart';
@@ -1030,6 +1031,11 @@ class _RegisterScreenState extends State<RegisterScreen> {
   }
 
   Widget _buildToolbar() {
+    final scheme = Theme.of(context).colorScheme;
+    final searchBorder = OutlineInputBorder(
+      borderRadius: PosTheme.borderRadius,
+      borderSide: PosTheme.borderSide(scheme),
+    );
     final search = TextField(
       controller: _searchController,
       focusNode: _searchFocus,
@@ -1040,6 +1046,8 @@ class _RegisterScreenState extends State<RegisterScreen> {
       style: const TextStyle(fontSize: 14),
       decoration: InputDecoration(
         isDense: true,
+        filled: true,
+        fillColor: scheme.surface,
         contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
         prefixIcon: const Icon(Icons.search, size: 18),
         prefixIconConstraints: const BoxConstraints(
@@ -1069,7 +1077,12 @@ class _RegisterScreenState extends State<RegisterScreen> {
           minHeight: 30,
         ),
         hintText: tr('register.searchHint'),
-        border: const OutlineInputBorder(),
+        border: searchBorder,
+        enabledBorder: searchBorder,
+        focusedBorder: OutlineInputBorder(
+          borderRadius: PosTheme.borderRadius,
+          borderSide: BorderSide(color: scheme.primary, width: 1.5),
+        ),
       ),
     );
     final toggle = SegmentedButton<bool>(
@@ -1091,6 +1104,14 @@ class _RegisterScreenState extends State<RegisterScreen> {
         visualDensity: const VisualDensity(horizontal: -2, vertical: -3),
         padding: const EdgeInsets.symmetric(horizontal: 10),
         textStyle: const TextStyle(fontSize: 13),
+        backgroundColor: scheme.surface,
+        foregroundColor: scheme.onSurfaceVariant,
+        selectedBackgroundColor: PosTheme.activeFill(scheme),
+        selectedForegroundColor: scheme.onPrimaryContainer,
+        side: PosTheme.borderSide(scheme),
+        shape: const RoundedRectangleBorder(
+          borderRadius: PosTheme.borderRadius,
+        ),
       ).copyWith(
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         minimumSize: const WidgetStatePropertyAll(Size(0, 32)),
@@ -1163,6 +1184,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
   Widget _buildOpenPriceActions() {
     final items = _cache.openPriceProducts;
     if (items.isEmpty) return const SizedBox.shrink();
+    final scheme = Theme.of(context).colorScheme;
     return Align(
       alignment: Alignment.centerLeft,
       child: SingleChildScrollView(
@@ -1173,8 +1195,15 @@ class _RegisterScreenState extends State<RegisterScreen> {
           children: [
             for (final product in items)
               ActionChip(
+                elevation: 0,
+                pressElevation: 0,
                 visualDensity: VisualDensity.compact,
                 materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                backgroundColor: scheme.surface,
+                side: PosTheme.borderSide(scheme),
+                shape: const RoundedRectangleBorder(
+                  borderRadius: PosTheme.borderRadius,
+                ),
                 avatar: const Icon(Icons.add, size: 16),
                 label: Text(product.name),
                 onPressed: () => _pickOpenPrice(product),
@@ -1314,17 +1343,37 @@ class _RegisterScreenState extends State<RegisterScreen> {
   Widget _buildCartSummary() {
     final cart = _register.active;
     final count = cart.lines.fold<int>(0, (count, line) => count + line.qty);
-    return Material(
-      color: Theme.of(context).colorScheme.surfaceContainer,
+    final scheme = Theme.of(context).colorScheme;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: scheme.surface,
+        border: Border(top: BorderSide(color: scheme.outlineVariant)),
+      ),
       child: SafeArea(
         top: false,
-        minimum: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        minimum: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
         child: Row(
           children: [
             Expanded(
               child: OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  elevation: 0,
+                  shadowColor: Colors.transparent,
+                  backgroundColor: scheme.surface,
+                  foregroundColor: scheme.onSurface,
+                  side: PosTheme.borderSide(scheme),
+                  shape: const RoundedRectangleBorder(
+                    borderRadius: PosTheme.borderRadius,
+                  ),
+                  minimumSize: const Size(0, 36),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
+                  ),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
                 onPressed: _openCartSheet,
-                icon: const Icon(Icons.shopping_cart_outlined),
+                icon: const Icon(Icons.shopping_cart_outlined, size: 16),
                 label: Text(
                   tr('register.openCart', {
                     'count': count,
@@ -1337,6 +1386,19 @@ class _RegisterScreenState extends State<RegisterScreen> {
             ),
             const SizedBox(width: 8),
             FilledButton(
+              style: FilledButton.styleFrom(
+                elevation: 0,
+                shadowColor: Colors.transparent,
+                shape: const RoundedRectangleBorder(
+                  borderRadius: PosTheme.borderRadius,
+                ),
+                minimumSize: const Size(0, 36),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
               onPressed: cart.isEmpty ? null : _checkout,
               child: Text(_chargeButtonLabel),
             ),
@@ -1405,6 +1467,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
     // The body's AnimatedBuilder on _register (which forwards every cart's
     // notifications) drives rebuilds, so no inner listener is needed here.
     final cart = _register.active;
+    final scheme = Theme.of(context).colorScheme;
     return Column(
       children: [
         Expanded(
@@ -1421,7 +1484,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
         ),
         const Divider(height: 1),
         Padding(
-          padding: const EdgeInsets.fromLTRB(12, 6, 6, 4),
+          padding: const EdgeInsets.fromLTRB(12, 6, 8, 4),
           child: Row(
             children: [
               Text(
@@ -1441,15 +1504,21 @@ class _RegisterScreenState extends State<RegisterScreen> {
                   ),
                 ),
               ),
+              const SizedBox(width: 6),
               IconButton(
                 tooltip: tr('register.marginBreakdown'),
                 icon: const Icon(Icons.insights_outlined),
-                iconSize: 18,
+                iconSize: 17,
                 padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
                 style: IconButton.styleFrom(
-                  minimumSize: const Size(32, 32),
+                  minimumSize: const Size(30, 30),
                   padding: EdgeInsets.zero,
+                  backgroundColor: scheme.surface,
+                  shape: PosTheme.outlinedShape(
+                    scheme,
+                    disabled: cart.isEmpty,
+                  ),
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 ),
                 onPressed: cart.isEmpty ? null : () => _showMargins(cart),
@@ -1464,14 +1533,20 @@ class _RegisterScreenState extends State<RegisterScreen> {
               Expanded(
                 child: FilledButton.icon(
                   style: FilledButton.styleFrom(
+                    elevation: 0,
+                    shadowColor: Colors.transparent,
                     visualDensity: VisualDensity.compact,
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    minimumSize: const Size(0, 34),
+                    shape: const RoundedRectangleBorder(
+                      borderRadius: PosTheme.borderRadius,
+                    ),
                     padding: const EdgeInsets.symmetric(
                       horizontal: 12,
-                      vertical: 10,
+                      vertical: 8,
                     ),
                   ),
-                  icon: const Icon(Icons.payments, size: 18),
+                  icon: const Icon(Icons.payments, size: 16),
                   label: Text(
                     _chargeButtonLabel,
                     maxLines: 1,
@@ -1483,14 +1558,23 @@ class _RegisterScreenState extends State<RegisterScreen> {
               const SizedBox(width: 8),
               OutlinedButton.icon(
                 style: OutlinedButton.styleFrom(
+                  elevation: 0,
+                  shadowColor: Colors.transparent,
+                  backgroundColor: scheme.surface,
+                  foregroundColor: scheme.onSurface,
+                  side: PosTheme.borderSide(scheme, disabled: cart.isEmpty),
                   visualDensity: VisualDensity.compact,
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  minimumSize: const Size(0, 34),
+                  shape: const RoundedRectangleBorder(
+                    borderRadius: PosTheme.borderRadius,
+                  ),
                   padding: const EdgeInsets.symmetric(
                     horizontal: 10,
-                    vertical: 10,
+                    vertical: 8,
                   ),
                 ),
-                icon: const Icon(Icons.assignment_return, size: 18),
+                icon: const Icon(Icons.assignment_return, size: 16),
                 label: Text(tr('register.return')),
                 onPressed:
                     cart.isEmpty ? null : onReturn ?? _startReturnFromCart,
@@ -2005,27 +2089,55 @@ class _CartRail extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return Container(
-      width: 76,
-      color: scheme.surfaceContainerHighest,
+      width: 72,
+      color: scheme.surfaceContainerLowest,
       // The "+" rides as the last item just below the final cart, instead of
       // being pinned to the rail's bottom edge.
       child: ListView.builder(
-        padding: EdgeInsets.zero,
+        padding: const EdgeInsets.all(6),
         itemCount: register.count + 1,
         itemBuilder: (context, i) {
           if (i == register.count) {
             final shortcutLabel = 'Ctrl+${_newCartShortcut.trigger.keyLabel}';
             return Tooltip(
               message: '${tr('register.newCart')} ($shortcutLabel)',
-              child: TextButton.icon(
-                onPressed: register.addCart,
-                style: TextButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 4),
-                ),
-                icon: const Icon(Icons.add, size: 20),
-                label: Text(
-                  shortcutLabel,
-                  style: Theme.of(context).textTheme.labelSmall,
+              child: SizedBox(
+                width: double.infinity,
+                child: OutlinedButton(
+                  onPressed: register.addCart,
+                  style: OutlinedButton.styleFrom(
+                    elevation: 0,
+                    shadowColor: Colors.transparent,
+                    backgroundColor: scheme.surface,
+                    foregroundColor: scheme.onSurfaceVariant,
+                    side: PosTheme.borderSide(scheme),
+                    shape: const RoundedRectangleBorder(
+                      borderRadius: PosTheme.borderRadius,
+                    ),
+                    minimumSize: const Size(0, 42),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 4,
+                      vertical: 6,
+                    ),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.add, size: 16),
+                      const SizedBox(height: 1),
+                      Text(
+                        shortcutLabel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontFamily: 'monospace',
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             );
@@ -2033,67 +2145,99 @@ class _CartRail extends StatelessWidget {
           final cart = register.carts[i];
           final selected = i == register.activeIndex;
           final n = cart.lines.length;
-          return InkWell(
-            onTap: () => register.select(i),
-            onLongPress: () => onRename(i), // touch shortcut to rename
-            child: Container(
-              color: selected ? scheme.primaryContainer : null,
-              padding: const EdgeInsets.only(
-                top: 8,
-                bottom: 12,
-                left: 4,
-                right: 4,
-              ),
-              child: Column(
-                children: [
-                  // The ⋮ menu lives only on the active cart — left-click works
-                  // everywhere (touch, mouse), unlike right-click/long-press.
-                  SizedBox(
-                    height: 24,
-                    child:
-                        selected
-                            ? PopupMenuButton<String>(
-                              padding: EdgeInsets.zero,
-                              iconSize: 18,
-                              tooltip: '',
-                              icon: const Icon(Icons.more_vert),
-                              onSelected: (choice) {
-                                if (choice == 'rename') onRename(i);
-                                if (choice == 'close') onClose(i);
-                              },
-                              itemBuilder:
-                                  (_) => [
-                                    PopupMenuItem(
-                                      value: 'rename',
-                                      child: Text(tr('register.rename')),
-                                    ),
-                                    PopupMenuItem(
-                                      value: 'close',
-                                      child: Text(tr('common.close')),
-                                    ),
-                                  ],
-                            )
-                            : null,
+          return Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: Material(
+              color: selected ? PosTheme.activeFill(scheme) : scheme.surface,
+              shape: PosTheme.outlinedShape(scheme, active: selected),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                onTap: () => register.select(i),
+                onLongPress: () => onRename(i), // touch shortcut to rename
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    4,
+                    selected ? 2 : 8,
+                    4,
+                    selected ? 6 : 8,
                   ),
-                  Text(
-                    register.labelFor(i),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontWeight:
-                          selected ? FontWeight.bold : FontWeight.normal,
-                    ),
-                  ),
-                  if (n > 0)
-                    Text(
-                      tr('register.itemCount', {'count': n}),
-                      style: TextStyle(
-                        fontSize: 10,
-                        color: scheme.onSurfaceVariant,
+                  child: Column(
+                    children: [
+                      // The ⋮ menu lives only on the active cart — left-click
+                      // works everywhere (touch, mouse), unlike right-click/
+                      // long-press.
+                      if (selected)
+                        SizedBox(
+                          height: 18,
+                          child: Align(
+                            alignment: Alignment.centerRight,
+                            child: SizedBox(
+                              width: 20,
+                              height: 18,
+                              child: PopupMenuButton<String>(
+                                padding: EdgeInsets.zero,
+                                iconSize: 15,
+                                tooltip: '',
+                                style: IconButton.styleFrom(
+                                  minimumSize: const Size(18, 18),
+                                  padding: EdgeInsets.zero,
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                ),
+                                icon: const Icon(Icons.more_vert),
+                                onSelected: (choice) {
+                                  if (choice == 'rename') onRename(i);
+                                  if (choice == 'close') onClose(i);
+                                },
+                                itemBuilder:
+                                    (_) => [
+                                      PopupMenuItem(
+                                        value: 'rename',
+                                        child: Text(tr('register.rename')),
+                                      ),
+                                      PopupMenuItem(
+                                        value: 'close',
+                                        child: Text(tr('common.close')),
+                                      ),
+                                    ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      Text(
+                        register.labelFor(i),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight:
+                              selected ? FontWeight.w700 : FontWeight.w500,
+                          color:
+                              selected
+                                  ? scheme.onPrimaryContainer
+                                  : scheme.onSurface,
+                        ),
                       ),
-                    ),
-                ],
+                      if (n > 0)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 1),
+                          child: Text(
+                            tr('register.itemCount', {'count': n}),
+                            style: TextStyle(
+                              fontSize: 10,
+                              color:
+                                  selected
+                                      ? scheme.onPrimaryContainer.withValues(
+                                        alpha: 0.8,
+                                      )
+                                      : scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
               ),
             ),
           );
@@ -2116,11 +2260,12 @@ class _CartLineTile extends StatelessWidget {
     final scheme = theme.colorScheme;
     final overridden = line.overridePriceMinor != null;
     final stepperStyle = IconButton.styleFrom(
-      minimumSize: const Size(26, 26),
+      minimumSize: const Size(24, 24),
       padding: EdgeInsets.zero,
+      shape: const RoundedRectangleBorder(),
       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
     );
-    const stepperConstraints = BoxConstraints(minWidth: 26, minHeight: 26);
+    const stepperConstraints = BoxConstraints(minWidth: 24, minHeight: 24);
 
     return InkWell(
       onTap: () => _edit(context),
@@ -2177,32 +2322,55 @@ class _CartLineTile extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 6),
-                IconButton(
-                  icon: const Icon(Icons.remove_circle_outline),
-                  iconSize: 18,
-                  padding: EdgeInsets.zero,
-                  constraints: stepperConstraints,
-                  style: stepperStyle,
-                  onPressed: () => cart.setQty(line, line.qty - 1),
-                ),
-                ConstrainedBox(
-                  constraints: const BoxConstraints(minWidth: 20),
-                  child: Text(
-                    '${line.qty}',
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                    ),
+                Container(
+                  decoration: BoxDecoration(
+                    color: scheme.surface,
+                    border: Border.all(color: scheme.outlineVariant),
+                    borderRadius: PosTheme.borderRadius,
                   ),
-                ),
-                IconButton(
-                  icon: const Icon(Icons.add_circle_outline),
-                  iconSize: 18,
-                  padding: EdgeInsets.zero,
-                  constraints: stepperConstraints,
-                  style: stepperStyle,
-                  onPressed: () => cart.setQty(line, line.qty + 1),
+                  clipBehavior: Clip.antiAlias,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        icon: const Icon(Icons.remove),
+                        iconSize: 14,
+                        padding: EdgeInsets.zero,
+                        constraints: stepperConstraints,
+                        style: stepperStyle,
+                        onPressed: () => cart.setQty(line, line.qty - 1),
+                      ),
+                      Container(
+                        width: 1,
+                        height: 16,
+                        color: scheme.outlineVariant,
+                      ),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(minWidth: 24),
+                        child: Text(
+                          '${line.qty}',
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      Container(
+                        width: 1,
+                        height: 16,
+                        color: scheme.outlineVariant,
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.add),
+                        iconSize: 14,
+                        padding: EdgeInsets.zero,
+                        constraints: stepperConstraints,
+                        style: stepperStyle,
+                        onPressed: () => cart.setQty(line, line.qty + 1),
+                      ),
+                    ],
+                  ),
                 ),
                 const SizedBox(width: 8),
                 ConstrainedBox(

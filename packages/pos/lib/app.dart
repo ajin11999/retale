@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'i18n/i18n_service.dart';
 import 'screens/router_screen.dart';
+import 'theme/pos_theme.dart';
 
 /// Global handles so non-widget code (the auth layer, on session expiry) can
 /// drive navigation and surface a message without a [BuildContext].
@@ -23,11 +24,7 @@ class PosApp extends StatelessWidget {
           navigatorKey: navigatorKey,
           scaffoldMessengerKey: scaffoldMessengerKey,
           debugShowCheckedModeBanner: false,
-          theme: ThemeData(
-            colorScheme: ColorScheme.fromSeed(seedColor: Colors.indigo),
-            useMaterial3: true,
-            visualDensity: VisualDensity.compact,
-          ),
+          theme: PosTheme.light(),
           builder: (context, child) {
             final media = MediaQuery.of(context);
             return MediaQuery(
